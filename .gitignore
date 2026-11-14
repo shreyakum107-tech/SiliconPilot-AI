@@ -1,0 +1,153 @@
+
+# =============================================================================
+# SiliconPilot AI — .gitignore (Complete Private GitHub Backup)
+# =============================================================================
+# Preserve source code, models, datasets, reports, scripts, configs and backups.
+# Exclude only unnecessary environments, caches, temporary files and secrets.
+# =============================================================================
+
+# 1. Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.conda/
+
+# 2. Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+.pytest_cache/
+.tox/
+.nox/
+coverage.xml
+*.cover
+.coverage
+.coverage.*
+htmlcov/
+test-results/
+.mypy_cache/
+.pytype/
+.pyre/
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# 3. Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# 4. Scratch and temporary files
+scratch/
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+sp_sim_*
+sp_ac_*
+sp_tran_*
+temp_*.cir
+
+# 5. Build artifacts
+node_modules/
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+site-packages/
+MANIFEST
+
+# 6. Secrets and credentials
+.env
+.env.*
+*.env
+secrets.yaml
+secrets.json
+credentials.json
+*.pem
+*.key
+*.crt
+*.p12
+
+# 7. Operating system and IDE artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.Spotlight-V100
+.Trashes
+.vscode/
+.idea/
+
+# 8. Explicitly preserve project folders
+!src/
+!src/**
+!dashboard/
+!dashboard/**
+!tests/
+!tests/**
+!reports/
+!reports/**
+!notebooks/
+!notebooks/**
+!scripts/
+!scripts/**
+!config/
+!config/**
+!backups/
+!backups/**
+
+# 9. Preserve all trained models
+!models/
+!models/**
+!models/saved_models/
+!models/saved_models/**
+!*.joblib
+
+# 10. Preserve all datasets and simulation database
+!data/
+!data/**
+!data/raw/
+!data/raw/**
+!data/processed/
+!data/processed/**
+!data/iclr_adapt/
+!data/iclr_adapt/**
+!data/osiris/
+!data/osiris/**
+!data/sample/
+!data/sample/**
+!data/samples/
+!data/samples/**
+!data/simulation_results.db
+
+# 11. Explicitly preserve root project files
+!app.py
+!README.md
+!requirements.txt
+!.gitignore
+# Final exclusions: always exclude Python caches
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+# Final safety exclusions — never upload secrets or caches
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/secrets.json
+**/secrets.yaml
+**/credentials.json
+**/__pycache__/
+**/*.py[cod]
