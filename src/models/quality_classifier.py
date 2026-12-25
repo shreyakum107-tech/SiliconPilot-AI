@@ -12,6 +12,7 @@ from sklearn.ensemble import ExtraTreesClassifier, GradientBoostingClassifier, R
 
 from config.settings import RANDOM_SEED
 from src.data.preprocessing import DataPreprocessor
+from src.data.provenance import UNKNOWN_PROVENANCE, shared_provenance
 from src.evaluation.model_evaluator import ModelEvaluator
 from src.models.model_registry import ModelRegistry
 from src.utils.logger import get_logger
@@ -31,6 +32,7 @@ class QualityClassifier:
         self.preprocessor = DataPreprocessor(scaler_type="robust")
         self.feature_names: list[str] = []
         self.metrics_: Dict[str, float] = {}
+        self.provenance_ = UNKNOWN_PROVENANCE
 
     def _build_model(self) -> Any:
         if self.algorithm == "rf":
@@ -49,6 +51,7 @@ class QualityClassifier:
         y_test: pd.Series | np.ndarray,
     ) -> Dict[str, float]:
         """Trains classification model and evaluates accuracy, precision, recall, and F1."""
+        self.provenance_ = shared_provenance(X_train, X_test, y_train, y_test)
         self.feature_names = list(X_train.columns)
 
         logger.info(f"Training QualityClassifier ({self.algorithm}) on {len(X_train)} samples...")
@@ -83,8 +86,9 @@ class QualityClassifier:
             feature_names=self.feature_names,
             target_names=["drc_clean_probability"],
             metrics=self.metrics_,
-            dataset_name="ICLR-ADAPT / OSIRIS Verification",
-            description=f"Layout DRC/LVS verification classifier using {self.algorithm.upper()}",
+            dataset_name=self.provenance_.title,
+            data_provenance=self.provenance_,
+            description=f"Predicts the dataset's clean label using {self.algorithm.upper()}; does not run DRC or LVS",
         )
         return str(path)
 

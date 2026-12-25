@@ -14,7 +14,7 @@ from typing import Dict, List, Any, Optional
 import pandas as pd
 import numpy as np
 
-from src.simulation.simulation_metrics import ExtractedMetrics
+from src.simulation.simulation_metrics import PARTLY_SIMULATED, ExtractedMetrics
 from src.utils.logger import get_logger
 
 logger = get_logger("src.simulation.simulation_validator")
@@ -183,9 +183,21 @@ class SimulationValidator:
         mean_rel_err = float(np.mean(rel_errors)) if len(rel_errors) > 0 else None
 
         # Verdict
-        if spice_metrics.convergence_status != "Converged":
+        if spice_metrics.simulator_did_not_start:
+            verdict = "NOT SIMULATED (Simulator Did Not Start)"
+            summary = f"Candidate {candidate_id} was not validated, because the simulator did not start. This says nothing about the circuit."
+        elif spice_metrics.convergence_status.startswith(PARTLY_SIMULATED) and spice_metrics.bias_status != "invalid":
+            verdict = "INCOMPLETE (Simulator Did Not Start for One Analysis)"
+            summary = f"Candidate {candidate_id} was only partly simulated, because the simulator did not start for one analysis."
+        elif spice_metrics.convergence_status != "Converged":
             verdict = f"REJECTED ({spice_metrics.convergence_status})"
             summary = f"Candidate {candidate_id} failed physical electrical validation ({spice_metrics.convergence_status})."
+        elif spice_metrics.phase_margin_deg is not None and spice_metrics.phase_margin_deg <= 0:
+            verdict = f"REJECTED (Unstable: phase margin {spice_metrics.phase_margin_deg:.1f} deg)"
+            summary = f"Candidate {candidate_id} is unstable in unity-gain feedback (phase margin {spice_metrics.phase_margin_deg:.1f} deg)."
+        elif spice_metrics.phase_margin_deg is None:
+            verdict = "INCOMPLETE (Stability Not Determined)"
+            summary = f"Candidate {candidate_id} simulation completed, but its phase margin is unavailable, so stability is not established."
         elif mean_rel_err is None:
             verdict = "INCOMPLETE (No Valid Metrics)"
             summary = f"Candidate {candidate_id} simulation completed but yielded no measurable metrics."

@@ -15,7 +15,7 @@ from dashboard.components.header import render_header
 from src.simulation.ngspice_runner import get_shared_ngspice_runner
 from src.simulation.netlist_manager import NetlistManager
 from src.simulation.simulation_parser import SimulationParser
-from src.simulation.simulation_metrics import SimulationMetricsExtractor
+from src.simulation.simulation_metrics import METRICS_REVISION, SimulationMetricsExtractor
 from src.simulation.simulation_validator import SimulationValidator
 from src.simulation.feedback_db import FeedbackDatabase
 from src.optimization.candidate_optimizer import CandidateOptimizer
@@ -139,10 +139,81 @@ def plot_transient_step(tran_data, title="SPICE Closed-Loop Step Response & Slew
     return fig
 
 
+MIN_PHASE_MARGIN_DEG = 40.0  # same limit as CandidateOptimizer.run_simulation_validation
+
+
+def show_simulation_status(metrics, topology, total_time):
+    """States plainly whether the result is valid, unstable, incomplete or invalid."""
+    if metrics.simulator_did_not_start:
+        st.error(f"**Simulation did not run.** {metrics.convergence_status}")
+    elif metrics.bias_status == "invalid":
+        st.error(
+            f"**Invalid operating point - results withheld.** {metrics.bias_issues}. The solver ran, but the "
+            "circuit is not working as an amplifier at this bias, so its gain, bandwidth, phase margin and "
+            "speed are not shown."
+        )
+        if topology in ("miller_2stage", "five_transistors_ota"):
+            st.info("To give the tail transistor more headroom, lower the bias current or increase W x M / L.")
+    elif metrics.convergence_status != "Converged":
+        st.warning(f"Simulation completed with status: {metrics.convergence_status} (in {total_time:.3f}s)")
+    elif metrics.stability_status == "unstable":
+        st.error(
+            f"**Unstable amplifier.** Phase margin is {metrics.phase_margin_deg:.1f}°, so it oscillates in "
+            "unity-gain feedback. Slew rate and settling time do not apply."
+        )
+    elif metrics.stability_status == "unknown":
+        st.warning("Simulation completed, but phase margin is unavailable, so stability is not established.")
+    elif metrics.phase_margin_deg < MIN_PHASE_MARGIN_DEG:
+        st.warning(
+            f"Simulation completed in {total_time:.3f} seconds. Phase margin {metrics.phase_margin_deg:.1f}° is "
+            f"below the {MIN_PHASE_MARGIN_DEG:.0f}° minimum used for candidate selection."
+        )
+    elif metrics.bias_status == "valid":
+        st.success(f"Simulation completed successfully in {total_time:.3f} seconds.")
+    if metrics.bias_status == "not_checked":
+        st.warning("Transistor operating regions were not checked for this run.")
+    st.caption(f"Notes: {metrics.notes}")
+
+
+def show_metric_cards(metrics):
+    missing = "Withheld" if metrics.bias_status == "invalid" else "Unavailable"
+
+    def text(value, fmt):
+        return fmt.format(value) if value is not None else missing
+
+    gbw = metrics.gain_bandwidth_product_hz
+    margin_label = "Phase Margin (unstable)" if metrics.stability_status == "unstable" else "Phase Margin"
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("DC Gain", text(metrics.dc_gain_db, "{:.1f} dB"))
+    m2.metric("Unity-Gain BW", text(gbw / 1e6 if gbw is not None else None, "{:.1f} MHz"))
+    m3.metric(margin_label, text(metrics.phase_margin_deg, "{:.1f}°"))
+    m4.metric("Slew Rate", text(metrics.slew_rate_v_per_us, "{:.1f} V/µs"))
+    m5.metric("Power Dissipation", f"{metrics.power_consumption_mw:.3f} mW" if metrics.power_consumption_mw is not None else "Unavailable")
+    m6.metric("Settling Time (2%)", text(metrics.settling_time_ns, "{:.1f} ns"))
+
+
+def ignored_parasitics(topology, pex_dict):
+    """Names the entered parasitics that the netlist template does not model."""
+    ignored = []
+    if "r_pex_out" in pex_dict:
+        ignored.append("R_pex")
+    if "c_pex_out" in pex_dict and topology in ("folded_cascode", "telescopic"):
+        ignored.append("C_pex")
+    return ignored
+
+
+def metrics_revision(spice_results_json):
+    """Metric version stored with a record, or 0 for records made before versions were stored."""
+    try:
+        return int(json.loads(spice_results_json).get("metrics_revision", 0))
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
 def render():
     render_header(
         "SPICE Electrical Simulation & Validation Studio",
-        "ngspice benchmark simulation; not silicon measurement, DRC/LVS signoff, or extracted parasitics",
+        "ngspice simulation with generic device models; not silicon measurement, DRC/LVS signoff, or extracted parasitics",
     )
 
     runner, net_mgr, parser, extractor, validator, feedback_db, optimizer = get_simulation_engine()
@@ -246,27 +317,21 @@ def render():
                 metrics = extractor.extract(res_ac, ac_data, tran_data, vdd=1.8, sim_result_tran=res_tran, supply_source="VDD")
 
             total_time = res_ac.execution_time_sec + res_tran.execution_time_sec
-            if metrics.convergence_status == "Converged":
-                st.success(f"Simulation completed successfully in {total_time:.3f} seconds.")
-            else:
-                st.warning(f"Simulation completed with status: {metrics.convergence_status} (in {total_time:.3f}s)")
-
-            # Metrics Cards with safe handling for unavailable/None metrics
-            m1, m2, m3, m4, m5, m6 = st.columns(6)
-            m1.metric("DC Gain", f"{metrics.dc_gain_db:.1f} dB" if metrics.dc_gain_db is not None else "Unavailable")
-            m2.metric("Unity-Gain BW", f"{metrics.gain_bandwidth_product_hz/1e6:.1f} MHz" if metrics.gain_bandwidth_product_hz is not None else "Unavailable")
-            m3.metric("Phase Margin", f"{metrics.phase_margin_deg:.1f}°" if metrics.phase_margin_deg is not None else "Unavailable")
-            m4.metric("Slew Rate", f"{metrics.slew_rate_v_per_us:.1f} V/µs" if metrics.slew_rate_v_per_us is not None else "Unavailable")
-            m5.metric("Power Dissipation", f"{metrics.power_consumption_mw:.3f} mW" if metrics.power_consumption_mw is not None else "Unavailable")
-            m6.metric("Settling Time", f"{metrics.settling_time_ns:.1f} ns" if metrics.settling_time_ns is not None else "Unavailable")
+            show_simulation_status(metrics, topology, total_time)
+            ignored = ignored_parasitics(topology, pex_dict)
+            if ignored:
+                st.warning(f"{' and '.join(ignored)} not included: this circuit template does not model it, so the results ignore the value you entered.")
+            show_metric_cards(metrics)
 
             # Waveform Visualizations
+            # Curves of a circuit at an invalid operating point would look like amplifier data.
+            show_curves = metrics.bias_status != "invalid"
             bode_col, tran_col = st.columns([3, 2])
             with bode_col:
-                if ac_data.is_valid:
+                if ac_data.is_valid and show_curves:
                     st.plotly_chart(plot_bode_diagram(ac_data), width="stretch")
             with tran_col:
-                if tran_data.is_valid:
+                if tran_data.is_valid and show_curves:
                     st.plotly_chart(plot_transient_step(tran_data), width="stretch")
 
             with st.expander("📄 View Generated SPICE Netlist & Engine Console Output"):
@@ -279,7 +344,7 @@ def render():
         st.markdown("### 🏆 Closed-Loop Pareto Candidate Validation (Top-3)")
         st.caption(
             "Workflow: generate exploratory candidates → rank estimates → simulate selected candidates with ngspice. "
-            "This benchmark simulation is not silicon measurement, DRC/LVS, or foundry signoff."
+            "This simulation with generic device models is not silicon measurement, DRC/LVS, or foundry signoff."
         )
 
         val_col1, val_col2 = st.columns([1, 1])
@@ -396,8 +461,16 @@ def render():
             )
 
         if len(history_df) > 0:
+            history_df["metrics_revision"] = history_df["spice_results_json"].map(metrics_revision)
+            older = int((history_df["metrics_revision"] < METRICS_REVISION).sum())
+            if older:
+                st.warning(
+                    f"{older} stored record(s) use an earlier metric method (metrics_revision below {METRICS_REVISION}). "
+                    "Their gain, bandwidth, phase margin and settling values are not comparable with current results, "
+                    "whatever their training flag says."
+                )
             st.dataframe(
-                history_df[["record_id", "circuit_id", "topology", "timestamp", "simulation_status", "mean_relative_error", "verified_for_training"]],
+                history_df[["record_id", "circuit_id", "topology", "timestamp", "simulation_status", "mean_relative_error", "verified_for_training", "metrics_revision"]],
                 width="stretch",
             )
         else:

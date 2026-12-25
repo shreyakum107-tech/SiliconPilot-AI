@@ -14,6 +14,7 @@ from dashboard.components.layout_visualizer import (
 )
 from src.optimization.candidate_optimizer import CandidateOptimizer, SUPPORTED_PARAMETER_BOUNDS
 from src.data.osiris_loader import OsirisLoader
+from src.data.provenance import DatasetUnavailableError
 from src.models.model_registry import ModelRegistry
 
 
@@ -128,7 +129,11 @@ def render():
             )
 
     else:
-        candidates = load_candidate_pool()
+        try:
+            candidates = load_candidate_pool()
+        except DatasetUnavailableError as exc:
+            st.error(str(exc))
+            return
         candidates = candidates.drop(columns=["drc_clean", "lvs_verified"], errors="ignore")
         candidates["drc_status"] = "Not verified"
         if "perturbation_displacement" not in candidates.columns:

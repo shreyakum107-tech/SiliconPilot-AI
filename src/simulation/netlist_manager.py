@@ -4,19 +4,20 @@ Generates parameterized SPICE netlists for analog IC topologies, mapping candida
 sizing parameters to transistor devices, bias networks, compensation, and parasitic loads.
 """
 
+import math
 from typing import Dict, Any, Optional
+from src.simulation.ngspice_runner import DEFAULT_AC_SWEEP
 from src.utils.logger import get_logger
 
 logger = get_logger("src.simulation.netlist_manager")
 
-# Standard 180nm CMOS Model Library (Predictive/Benchmark)
-# Strictly calibrated standard models for SPICE simulation.
-# NOTE: These are standard benchmark device models, not a proprietary foundry PDK.
+# Generic 180nm CMOS model library for SPICE simulation.
+# NOTE: These are generic Level-1 device models, not calibrated to a foundry process and not a foundry PDK.
 STANDARD_180NM_MODELS = """
 * ==============================================================================
-* SiliconPilot Standard Calibrated 180nm CMOS Model Library
-* Type: Benchmark Empirical SPICE Models (Predictive Level-1 / BSIM Calibrated)
-* NOTE: Non-proprietary open models for academic & comparative validation.
+* SiliconPilot generic 180nm CMOS model library
+* Type: Generic Level-1 device models, not calibrated to a foundry process
+* NOTE: For comparing circuits. Not a foundry PDK.
 * ==============================================================================
 .model NMOS_180 NMOS (
 + LEVEL=1 
@@ -45,6 +46,19 @@ STANDARD_180NM_MODELS = """
 )
 """
 
+# KP of the models above [A/V^2], used only for first-order (square-law) design equations.
+KP_NMOS_180 = 170e-6
+KP_PMOS_180 = 50e-6
+
+# p2/GBW = tan(60 deg): two-pole design target for the default Miller capacitor.
+MILLER_P2_TO_GBW_RATIO = 1.73
+
+# Closed-loop step test: total step, centred on the common-mode voltage. The telescopic stage has
+# little common-mode range (0.4 V steps push its tail and input pair out of saturation).
+STEP_VOLTS = 0.4
+TELESCOPIC_STEP_VOLTS = 0.2
+STEP_DELAY_S = 5e-9
+
 
 class NetlistManager:
     """
@@ -71,8 +85,8 @@ class NetlistManager:
         topology: str,
         params: Dict[str, Any],
         mode: str = "ac",
-        ac_sweep: str = "dec 20 100 100Meg",
-        tran_params: str = "0.1n 40n",
+        ac_sweep: str = DEFAULT_AC_SWEEP,
+        tran_params: Optional[str] = None,
         pex_parasitics: Optional[Dict[str, float]] = None,
     ) -> str:
         """
@@ -87,11 +101,13 @@ class NetlistManager:
                     - multiplicity: int
                     - ibias_ua: optional float (microamps)
                     - cload_pf: optional float (picofarads)
-                    - ccomp_pf: optional float (picofarads, for 2-stage)
+                    - ccomp_pf: optional float (picofarads, for 2-stage). Used as given; when
+                      omitted, a default is sized for the load capacitance.
                     - vdd: optional float (Volts)
             mode: 'ac' (open-loop frequency sweep), 'tran' (closed-loop step response), or 'both'.
             ac_sweep: SPICE AC sweep arguments.
-            tran_params: SPICE TRAN analysis arguments.
+            tran_params: SPICE TRAN analysis arguments. When omitted, the run length is set from
+                the estimated slewing and settling time of the design.
             pex_parasitics: Optional dictionary of layout parasitics (e.g. c_pex_out, r_pex_out).
 
         Returns:
@@ -151,22 +167,72 @@ class NetlistManager:
             "vcm": vdd / 2.0,
         }
 
+    @staticmethod
+    def _step_test(tran_params: Optional[str], slew_v_per_s: float, bandwidth_rad_s: float,
+                   step_volts: float = STEP_VOLTS) -> tuple:
+        """
+        Returns (pulse source, .tran arguments) for the closed-loop step response.
+
+        Each half of the pulse lasts five times the first-order estimate of slewing plus linear
+        settling (six time constants), so the output can settle before the input changes again.
+        """
+        half = max(20e-9, 5.0 * (step_volts / slew_v_per_s + 6.0 / bandwidth_rad_s))
+        level = step_volts / 2.0
+        pulse = f"pulse(-{level} {level} {STEP_DELAY_S * 1e9:g}n 0.5n 0.5n {half * 1e9:.4g}n {4 * half * 1e9:.4g}n)"
+        if tran_params is None:
+            # 0.1 ns resolves the input edges; at most 20,000 steps per half keeps slow designs quick.
+            step = max(half / 20000, min(half / 2000, 0.1e-9))
+            tran_params = f"{step * 1e9:.4g}n {(STEP_DELAY_S + 2 * half) * 1e9:.4g}n"
+        return pulse, tran_params
+
     def _build_miller_2stage(
         self,
         params: Dict[str, Any],
         mode: str,
         ac_sweep: str,
-        tran_params: str,
+        tran_params: Optional[str],
         pex: Optional[Dict[str, float]],
     ) -> str:
         """Constructs Two-Stage Miller Compensated Operational Amplifier Netlist."""
         s = self._extract_sizes(params)
         w_in = s["w"] * s["m"]
         w_load = max(15.0, s["w"] * 1.2)
-        w_tail = 20.0
         l_tail = 1.0
-        w_stage2_p = 2.0 * w_load
+        # Above 20 uA the bias devices widen with the current. This holds their overdrive near
+        # 0.15 V, which leaves the tail device headroom below the input pair.
+        bias_scale = max(1.0, s["ibias_ua"] / 20.0)
+        w_mirror = 10.0 * bias_scale
+        w_tail = 2.0 * w_mirror
         w_stage2_n = 2.0 * w_tail
+
+        # Bias: at balance VSG6 = VSG1, so MP6 carries (W6/W_load) * Itail/2. It must equal the
+        # MN7 current, (W7/W_tail) * Itail, or the output rails: W6/W_load = 2 * W7/W_tail.
+        # This holds while the tail device is saturated. A high bias current through a small
+        # input W/L still leaves it no headroom at this common-mode voltage; the operating-point
+        # check in SimulationMetricsExtractor reports those designs as invalid.
+        w_stage2_p = 2.0 * w_load * (w_stage2_n / w_tail)
+
+        # Compensation (square-law estimates at the nominal bias point).
+        ibias = max(s["ibias_ua"], 1e-3) * 1e-6  # keeps the estimates finite at zero bias
+        i_tail = ibias * (w_tail / w_mirror)
+        i_stage2 = ibias * (w_stage2_n / w_mirror)
+        gm1 = math.sqrt(2.0 * KP_NMOS_180 * (w_in / s["l"]) * (i_tail / 2.0))
+        gm6 = math.sqrt(2.0 * KP_PMOS_180 * (w_stage2_p / s["l"]) * i_stage2)
+        # Rz = 1/gm6 cancels the feed-forward current that causes the right-half-plane zero.
+        r_zero = 1.0 / gm6
+        c_out_pf = s["cload_pf"] + max(0.0, (pex or {}).get("c_pex_out", 0.0))
+        ccomp_pf = s["ccomp_pf"]
+        if "ccomp_pf" not in params:
+            # GBW = gm1/Cc and p2 = gm6/CL, so Cc >= ratio * (gm1/gm6) * CL sets p2/GBW.
+            # CL includes the entered output parasitic, which loads the amplifier the same way.
+            ccomp_pf = max(ccomp_pf, MILLER_P2_TO_GBW_RATIO * (gm1 / gm6) * c_out_pf)
+
+        # Slewing is limited by Itail into Cc, or by the second stage into Cc + CL.
+        pulse, tran_params = self._step_test(
+            tran_params,
+            slew_v_per_s=1e12 * min(i_tail / ccomp_pf, i_stage2 / (ccomp_pf + c_out_pf)),
+            bandwidth_rad_s=gm1 / (ccomp_pf * 1e-12),
+        )
 
         pex_block = ""
         out_node = "outp"
@@ -178,7 +244,7 @@ class NetlistManager:
         # Signal sources based on mode
         if mode == "tran":
             sources = f"""* Closed-Loop Step Response Sources
-VIN vin vcm pulse(-0.2 0.2 5n 0.5n 0.5n 20n 50n)
+VIN vin vcm {pulse}
 RFB outp vip 10
 """
         else:
@@ -199,8 +265,8 @@ IBIAS vdd nbias DC {s['ibias_ua']}u
 {sources}
 
 * Bias Current Mirror
-MNB nbias nbias vss vss NMOS_180 W=10u L={l_tail}u
-MNT tail  nbias vss vss NMOS_180 W={w_tail}u L={l_tail}u
+MNB nbias nbias vss vss NMOS_180 W={w_mirror:.2f}u L={l_tail}u
+MNT tail  nbias vss vss NMOS_180 W={w_tail:.2f}u L={l_tail}u
 
 * Stage 1: Differential Input Pair (vip=inverting, vin=non-inverting)
 MN1 out1 vip tail vss NMOS_180 W={w_in:.2f}u L={s['l']:.2f}u
@@ -214,8 +280,9 @@ MP2 out2 out1 vdd vdd PMOS_180 W={w_load:.2f}u L={s['l']:.2f}u
 MP6 outp out2 vdd vdd PMOS_180 W={w_stage2_p:.2f}u L={s['l']:.2f}u
 MN7 outp nbias vss vss NMOS_180 W={w_stage2_n:.2f}u L={l_tail}u
 
-* Miller Compensation & Load Capacitance
-CC out2 outp {s['ccomp_pf']:.3f}p
+* Miller Compensation (nulling resistor RZ = 1/gm6) & Load Capacitance
+RZ out2 nz {r_zero:.3f}
+CC nz outp {ccomp_pf:.3f}p
 CL {out_node} 0 {s['cload_pf']:.3f}p
 
 * Layout Parasitics (PEX Injection)
@@ -231,12 +298,19 @@ CL {out_node} 0 {s['cload_pf']:.3f}p
         netlist += ".end\n"
         return netlist
 
+    def _single_stage_step_test(self, tran_params, input_beta, i_tail, w_in, s, pex, step_volts=STEP_VOLTS) -> tuple:
+        """Step test for a one-stage OTA: Itail and gm1 drive the output capacitance."""
+        c_out = (s["cload_pf"] + max(0.0, (pex or {}).get("c_pex_out", 0.0))) * 1e-12
+        c_out += w_in * 1e-15  # overlap capacitance of the wide devices, about 1 fF/um in total
+        gm1 = math.sqrt(input_beta * i_tail)
+        return self._step_test(tran_params, i_tail / c_out, gm1 / c_out, step_volts)
+
     def _build_five_transistors_ota(
         self,
         params: Dict[str, Any],
         mode: str,
         ac_sweep: str,
-        tran_params: str,
+        tran_params: Optional[str],
         pex: Optional[Dict[str, float]],
     ) -> str:
         """Constructs Classic Five-Transistor Single-Stage Differential OTA Netlist."""
@@ -245,6 +319,8 @@ CL {out_node} 0 {s['cload_pf']:.3f}p
         w_load = max(15.0, s["w"] * 1.5)
         w_tail = 25.0
         l_tail = 1.0
+        i_tail = max(s["ibias_ua"], 1e-3) * 1e-6 * (w_tail / 10.0)
+        pulse, tran_params = self._single_stage_step_test(tran_params, KP_NMOS_180 * w_in / s["l"], i_tail, w_in, s, pex)
 
         pex_block = ""
         out_node = "outp"
@@ -255,7 +331,7 @@ CL {out_node} 0 {s['cload_pf']:.3f}p
 
         if mode == "tran":
             sources = f"""* Closed-Loop Step Response Sources
-VIP vip vcm pulse(-0.2 0.2 5n 0.5n 0.5n 20n 50n)
+VIP vip vcm {pulse}
 RFB outp vin 10
 """
         else:
@@ -308,7 +384,7 @@ CL {out_node} 0 {s['cload_pf']:.3f}p
         params: Dict[str, Any],
         mode: str,
         ac_sweep: str,
-        tran_params: str,
+        tran_params: Optional[str],
         pex: Optional[Dict[str, float]],
     ) -> str:
         """Constructs Folded Cascode OTA Netlist."""
@@ -316,10 +392,17 @@ CL {out_node} 0 {s['cload_pf']:.3f}p
         w_in = s["w"] * s["m"]
         w_cas = s["w"] * 1.2
         w_load = s["w"] * 1.5
+        i_tail = 0.5 * KP_PMOS_180 * (2.0 * w_load / s["l"]) * 0.05**2  # VSG - |VTO| = 50 mV
+        pulse, tran_params = self._single_stage_step_test(tran_params, KP_PMOS_180 * w_in / s["l"], i_tail, w_in, s, pex)
+
+        # Wide-swing mirror: the drain of MPB sits at VBP2 + VSG(MPC). Keeping it saturated needs
+        # VDD - VBP2 >= |VTP| + Vov(MPC) + Vov(MPB) = 0.50 (with body effect) + 0.25 + 0.23 V.
+        # All these widths scale with W, so the overdrives do not depend on the sizing.
+        vbp2 = s["vdd"] - 1.08
 
         if mode == "tran":
             sources = f"""* Closed-Loop Step Response Sources
-VIP vip vcm pulse(-0.2 0.2 5n 0.5n 0.5n 20n 50n)
+VIP vip vcm {pulse}
 RFB outp vin 10
 """
         else:
@@ -338,7 +421,7 @@ VCM vcm 0 DC {s['vcm']}
 
 * Bias Voltages
 VBP1 vbp1 0 DC {s['vdd'] - 0.5}
-VBP2 vbp2 0 DC {s['vdd'] - 0.9}
+VBP2 vbp2 0 DC {vbp2:.3f}
 VBN1 vbn1 0 DC 0.9
 VBN2 vbn2 0 DC 0.6
 
@@ -378,7 +461,7 @@ CL outp 0 {s['cload_pf']:.3f}p
         params: Dict[str, Any],
         mode: str,
         ac_sweep: str,
-        tran_params: str,
+        tran_params: Optional[str],
         pex: Optional[Dict[str, float]],
     ) -> str:
         """Constructs Telescopic Cascode OTA Netlist."""
@@ -386,10 +469,13 @@ CL outp 0 {s['cload_pf']:.3f}p
         w_in = s["w"] * s["m"]
         w_cas = s["w"] * 1.2
         w_load = s["w"] * 1.5
+        i_tail = 0.5 * KP_NMOS_180 * (2.0 * w_load / s["l"]) * 0.05**2  # VGS - VTO = 50 mV
+        pulse, tran_params = self._single_stage_step_test(tran_params, KP_NMOS_180 * w_in / s["l"], i_tail, w_in, s, pex,
+                                                           TELESCOPIC_STEP_VOLTS)
 
         if mode == "tran":
             sources = f"""* Closed-Loop Step Response Sources
-VIP vip vcm pulse(-0.2 0.2 5n 0.5n 0.5n 20n 50n)
+VIP vip vcm {pulse}
 RFB outp vin 10
 """
         else:

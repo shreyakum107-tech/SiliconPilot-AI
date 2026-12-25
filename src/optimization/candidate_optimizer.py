@@ -21,7 +21,7 @@ from src.models.model_policy import ModelTrustPolicy
 logger = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
-# Empirical Parameter Bounds (Derived from Training Benchmark Distributions)
+# Empirical Parameter Bounds (ranges of the generated sample, data/sample/generate_sample.py; not benchmark limits)
 # ---------------------------------------------------------------------------
 SUPPORTED_PARAMETER_BOUNDS: Dict[str, Dict[str, Any]] = {
     "transistor_width_W": {"min": 0.5, "max": 50.0, "unit": "µm", "type": "float"},
@@ -733,8 +733,9 @@ class CandidateOptimizer:
             )
             reports[cand_id] = report
 
-            # 5. Record to Feedback Database if requested (strictly require Converged status and valid error)
-            if db is not None:
+            # 5. Record to Feedback Database if requested (strictly require Converged status and valid error).
+            # A run whose simulator did not start is no result, so it is not recorded.
+            if db is not None and not m.simulator_did_not_start:
                 try:
                     db.record_simulation(
                         circuit_id=cand_id,
@@ -814,6 +815,12 @@ class CandidateOptimizer:
             justification = (
                 f"No candidate achieved unconditional physical stability (Phase Margin ≥ {min_phase_margin:.0f}° with "
                 "converged SPICE metrics). Stability gating eliminated all candidates."
+            )
+        not_started = [name for name, metrics in spice_metrics_dict.items() if metrics.simulator_did_not_start]
+        if not_started:
+            justification += (
+                f" The simulator did not start for {len(not_started)} of {len(evaluated)} candidates "
+                f"({', '.join(not_started)}), so nothing is known about them. Run the validation again."
             )
 
         return {

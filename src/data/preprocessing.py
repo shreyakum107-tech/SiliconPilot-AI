@@ -12,6 +12,7 @@ from sklearn.model_selection import GroupShuffleSplit, train_test_split
 from sklearn.preprocessing import RobustScaler, StandardScaler
 
 from config.settings import RANDOM_SEED, TEST_SIZE
+from src.data.provenance import attach, provenance_of
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -77,6 +78,11 @@ class DataPreprocessor:
             X_train, X_test, y_train, y_test = train_test_split(
                 X, y, test_size=test_size, random_state=random_state
             )
+
+        # Row selection must not lose where the rows came from
+        for part, whole in ((X_train, X), (X_test, X), (y_train, y), (y_test, y)):
+            if isinstance(part, (pd.DataFrame, pd.Series)):
+                attach(part, provenance_of(whole))
 
         logger.info(f"Split completed: Train={len(X_train)} samples, Test={len(X_test)} samples")
         return X_train, X_test, y_train, y_test

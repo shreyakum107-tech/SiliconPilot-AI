@@ -220,7 +220,7 @@ def test_provider_http_and_invalid_structured_responses_fail_closed():
 
 
 def test_text_only_chat_compatibility_and_model_provenance_labels():
-    chatbot = SiliconPilotChatbot()
+    chatbot = SiliconPilotChatbot(secrets={})
     answer = chatbot.respond("How do I layout a differential pair?")
     assert "Common-Centroid" in answer
     registry = chatbot.respond("What models are currently trained?")

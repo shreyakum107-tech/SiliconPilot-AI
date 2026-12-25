@@ -7,19 +7,15 @@ from collections import Counter
 import pandas as pd
 import streamlit as st
 
-from config.settings import DATA_DIR, RAW_DIR
+from config.settings import DATA_DIR
+from dashboard.components.data_origin import dataset_status, status_text
 from dashboard.components.header import render_header
-from src.assistant.vision import resolve_configured_provider_configs
+from dashboard.components.provider_panel import current_selection
+from src.assistant.provider_settings import find_key
+from src.assistant.providers.provider_factory import CHAT_PROVIDERS
+from src.assistant.vision import load_provider_secrets
 from src.models.model_registry import ModelRegistry
 from src.simulation.ngspice_runner import get_shared_ngspice_runner
-
-
-def _provider_secrets() -> dict:
-    try:
-        section = st.secrets.get("vision_assistant", {})
-        return {"vision_assistant": dict(section)} if hasattr(section, "items") else {}
-    except Exception:
-        return {}
 
 
 @st.cache_data(ttl=60)
@@ -51,23 +47,22 @@ def render() -> None:
     registry = ModelRegistry()
     models = registry.list_models()
     trust_counts = Counter(registry.get_model_status(name).get("trust_label", "unapproved") for name in models)
-    providers = resolve_configured_provider_configs(secrets=_provider_secrets())
+    secrets = load_provider_secrets()
+    selection = current_selection(secrets)
+    selected = CHAT_PROVIDERS.get(selection.provider or "")
     runner = get_shared_ngspice_runner()
 
-    dataset_assets = {
-        "ICLR-ADAPT benchmark index": RAW_DIR / "iclr_adapt" / "index.csv",
-        "OSIRIS benchmark archive": RAW_DIR / "osiris" / "variants.parquet",
-        "OSIRIS generated sample": DATA_DIR / "sample" / "osiris_sample.csv",
-    }
-    available_assets = sum(path.is_file() for path in dataset_assets.values())
+    datasets = dataset_status()
+    published = sum(provenance.origin == "benchmark" for _, provenance in datasets)
+    generated = sum(provenance.origin == "synthetic" for _, provenance in datasets)
     columns = st.columns(4)
-    columns[0].metric("Local data assets", f"{available_assets} / {len(dataset_assets)}")
+    columns[0].metric("Published datasets", str(published), f"plus {generated} generated", delta_color="off", delta_arrow="off")
     columns[1].metric(
         "Registered models",
         str(len(models)),
         f"{trust_counts.get('exploratory', 0)} exploratory · {trust_counts.get('restricted', 0)} restricted · {trust_counts.get('quarantined', 0)} quarantined",
     )
-    columns[2].metric("Vision providers configured", f"{len(providers)} / 2")
+    columns[2].metric("AI provider", selected.label if selected else "None selected")
     backend_ready = runner.is_available() and runner.is_session_healthy()
     columns[3].metric("ngspice backend", "Ready" if backend_ready else "Unavailable")
 
@@ -77,14 +72,14 @@ def render() -> None:
         st.markdown("#### Data availability")
         data_rows = [
             {
-                "Asset": label,
-                "Status": "Cached locally" if path.is_file() else "Not cached",
-                "Size": f"{path.stat().st_size / (1024 * 1024):.1f} MB" if path.is_file() else "Unavailable",
+                "Dataset": spec.name,
+                **status_text(provenance),
+                "Size": f"{spec.path.stat().st_size / (1024 * 1024):.1f} MB" if provenance.sha256 else "Unavailable",
             }
-            for label, path in dataset_assets.items()
+            for spec, provenance in datasets
         ]
         st.dataframe(pd.DataFrame(data_rows), width="stretch", hide_index=True)
-        st.caption("The OSIRIS sample is generated data; benchmark records and simulation records have separate provenance.")
+        st.caption("A dataset is called published benchmark data only when its file is identical to the publisher's file. Simulation records are kept separately.")
 
     with right:
         st.markdown("#### Model trust")
@@ -110,10 +105,11 @@ def render() -> None:
         st.caption("A loaded backend does not mean a simulation has run. Simulation results appear only after an explicit run.")
 
     with status_cols[1]:
+        st.write(f"**Selected for chat:** {selected.label} · `{selection.model or 'no model chosen'}`" if selected else "**Selected for chat:** no AI provider")
         for provider_id, label in (("gemini", "Gemini"), ("openai", "OpenAI")):
-            config = providers.get(provider_id)
-            st.write(f"**{label}:** configured · `{config.model}`" if config else f"**{label}:** not configured")
-        st.caption("Configuration means a model ID and credential are present. API access is unverified until a request succeeds.")
+            key, _ = find_key(CHAT_PROVIDERS[provider_id], secrets)
+            st.write(f"**{label}:** configured (API key present)" if key else f"**{label}:** not configured")
+        st.caption("A key alone does not activate a provider. API access is unverified until a request succeeds.")
 
     record_count = _simulation_record_count()
     st.subheader("Engineering capabilities")
@@ -126,6 +122,6 @@ def render() -> None:
     )
 
     st.info(
-        "Evidence boundaries: the DRC classifier is quarantined; the geometry model is restricted; the electrical predictor is trained on synthetic equations; "
-        "OSIRIS PEX outputs are benchmark-derived estimates. None of these are actual DRC/LVS results, extracted parasitics, or measured silicon."
+        "Evidence boundaries: the DRC classifier is quarantined; the geometry model is restricted; the electrical predictor is trained on generated data; "
+        "OSIRIS area and PEX estimates follow the averages of the published circuit families. None of these are actual DRC/LVS results, extracted parasitics, or measured silicon."
     )

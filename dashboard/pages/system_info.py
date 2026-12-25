@@ -22,10 +22,15 @@ import pandas as pd
 import psutil
 import streamlit as st
 
-from config.settings import DATA_DIR, RAW_DIR, REPORTS_DIR, MODEL_DIR
+from config.settings import DATA_DIR, REPORTS_DIR, MODEL_DIR
+from dashboard.components.data_origin import dataset_status, status_text
 from dashboard.components.header import render_header
+from dashboard.components.provider_panel import current_selection
 from dashboard.chat import SiliconPilotChatbot
-from src.assistant.vision import resolve_configured_provider_configs
+from src.assistant.provider_settings import KEY_SOURCES, find_key
+from src.assistant.providers.provider_factory import CHAT_PROVIDERS
+from src.assistant.vision import load_provider_secrets
+from src.data.provenance import GENERATED_SAMPLE, inspect_dataset
 from src.models.model_registry import ModelRegistry
 from src.simulation.ngspice_runner import get_shared_ngspice_runner, NGSpiceRunner
 
@@ -84,8 +89,8 @@ def render() -> None:
     )
 
     # Initialise diagnostic session state for active test results
-    if "diag_gemini_test_result" not in st.session_state:
-        st.session_state.diag_gemini_test_result = None
+    if "diag_provider_test_result" not in st.session_state:
+        st.session_state.diag_provider_test_result = None
     if "diag_ngspice_test_result" not in st.session_state:
         st.session_state.diag_ngspice_test_result = None
     if "app_init_time" not in st.session_state:
@@ -127,7 +132,7 @@ def render() -> None:
         deps_data = [
             {"Package": "Streamlit", "Installed Version": st.__version__, "Role": "UI Presentation & Multipage Routing"},
             {"Package": "NumPy", "Installed Version": numpy.__version__, "Role": "Numerical Arrays & Vector Math"},
-            {"Package": "pandas", "Installed Version": pd.__version__, "Role": "Tabular Data Structures & Benchmarks"},
+            {"Package": "pandas", "Installed Version": pd.__version__, "Role": "Tabular Data Structures"},
             {"Package": "SciPy", "Installed Version": scipy.__version__, "Role": "Scientific Optimizers & Filters"},
             {"Package": "scikit-learn", "Installed Version": sklearn.__version__, "Role": "ML Regressors, Classifiers & Pipelines"},
             {"Package": "Plotly", "Installed Version": plotly.__version__, "Role": "Interactive Bode & Waveform Plots"},
@@ -155,59 +160,82 @@ def render() -> None:
         st.caption("CUDA Status: PyTorch / CUDA runtime not installed in .venv (Inference runs in CPU mode).")
 
     # ---------------------------------------------------------------------------
-    # TAB 2: AI Provider Diagnostics (Gemini & OpenAI)
+    # TAB 2: AI Provider Diagnostics
     # ---------------------------------------------------------------------------
     with tabs[1]:
-        st.markdown("### 2.1 Multimodal Provider Configuration")
-        chatbot = SiliconPilotChatbot()
-        configs = resolve_configured_provider_configs()
+        st.markdown("### 2.1 AI Provider Configuration")
+        secrets = load_provider_secrets()
+        selection = current_selection(secrets)
+        chatbot = SiliconPilotChatbot(secrets=secrets, selection=selection)
 
         provider_rows = []
-        for p_id, p_name in [("gemini", "Google Gemini"), ("openai", "OpenAI")]:
-            cfg = configs.get(p_id)
-            if cfg and cfg.is_configured:
-                status_label = "Configured (API key present)"
-                model_name = cfg.model
-                source_label = "Local secrets.toml / Environment"
+        for p_id, info in CHAT_PROVIDERS.items():
+            key, source = find_key(info, secrets)
+            if not info.key_setting:
+                status_label, source = "No API key needed", "None"
+            elif key:
+                status_label, source = "Configured (API key present)", KEY_SOURCES[source].capitalize()
             else:
-                status_label = "Unconfigured (Missing API key)"
-                model_name = "N/A"
-                source_label = "None"
-
+                status_label, source = "Unconfigured (Missing API key)", "None"
             provider_rows.append({
-                "Provider": p_name,
+                "Provider": info.label,
+                "Selected": "Yes" if selection.provider == p_id else "No",
                 "Configuration Status": status_label,
-                "Model": model_name,
-                "Credential Source": source_label,
+                "Model": (selection.model or "Not chosen") if selection.provider == p_id else "N/A",
+                "Credential Source": source,
             })
         st.dataframe(pd.DataFrame(provider_rows), use_container_width=True, hide_index=True)
-        st.caption("🔒 Security Notice: Raw API keys and tokens are never printed or exported in diagnostics.")
+        st.caption("🔒 Security Notice: API keys are never printed or exported in diagnostics. Choose a provider on the AI Engineering Assistant page.")
 
         st.markdown("---")
-        st.markdown("### 2.2 Live Gemini API Connectivity Verification")
-        st.markdown("Perform an explicit, minimal live probe against the configured Google Gemini API endpoint.")
+        st.markdown("### 2.2 Selected Provider Connection Test")
+        if chatbot.is_ai_active:
+            st.markdown(f"**{CHAT_PROVIDERS[selection.provider].label}** (`{selection.model}`): {CHAT_PROVIDERS[selection.provider].test_note}")
+        else:
+            st.markdown(chatbot.provider_problem or "No AI provider is selected, so there is nothing to test.")
 
         col_probe_btn, col_probe_status = st.columns([3, 7])
         with col_probe_btn:
-            if st.button("🚀 Test Gemini API Connection", key="btn_test_gemini", type="primary"):
-                with st.spinner("Pinging Gemini endpoint..."):
-                    test_res = chatbot.test_connection()
-                    st.session_state.diag_gemini_test_result = test_res
+            if st.button("🚀 Test Selected Provider", key="btn_test_provider", type="primary", disabled=not chatbot.is_ai_active):
+                with st.spinner("Checking the selected provider..."):
+                    st.session_state.diag_provider_test_result = (selection, chatbot.test_connection())
 
-        res = st.session_state.diag_gemini_test_result
-        if res:
-            with col_probe_status:
-                if res["status"] == "verified_operational":
-                    st.success(f"✅ **{res['message']}**")
-                    st.markdown(f"- **Tested Model:** `{res['model']}`\n- **Roundtrip Latency:** `{res['latency_ms']} ms`\n- **Timestamp:** `{res['timestamp']}`")
-                elif res["status"] == "unconfigured":
-                    st.warning(f"⚠️ {res['message']}")
-                else:
-                    st.error(f"❌ **Connection Failed:** {res.get('error', 'Unknown error')}")
-                    st.markdown(f"- **Tested Model:** `{res.get('model')}`\n- **Timestamp:** `{res.get('timestamp')}`")
+        tested = st.session_state.diag_provider_test_result
+        res = tested[1] if tested and tested[0] == selection else None
+        with col_probe_status:
+            if res and res["status"] == "verified_operational":
+                st.success(f"✅ **{res['message']}**")
+                st.markdown(f"- **Tested Model:** `{res['model']}`\n- **Roundtrip Latency:** `{res['latency_ms']} ms`\n- **Timestamp:** `{res['timestamp']}`")
+            elif res:
+                st.error(f"❌ **Connection Failed:** {res.get('error', 'Unknown error')}")
+                st.markdown(f"- **Tested Model:** `{res.get('model')}`\n- **Timestamp:** `{res.get('timestamp')}`")
+            else:
+                st.info("Nothing is tested until you press the button.")
+
+        st.markdown("---")
+        st.markdown("### 2.3 Live Chat Turn Telemetry & Lifecycle Instrumentation")
+        last_turn = st.session_state.get("last_turn_telemetry")
+        if last_turn and isinstance(last_turn, dict):
+            c_t1, c_t2, c_t3, c_t4 = st.columns(4)
+            c_t1.metric("Configured Model", last_turn.get("requested_model", "N/A"))
+            c_t2.metric("Actual Model Used", last_turn.get("actual_model", "N/A"))
+            c_t3.metric("Thinking Level", str(last_turn.get("thinking_level") or "N/A").upper())
+            retry_cnt = last_turn.get("retry_count", 0)
+            c_t4.metric("API Calls / Retries", f"{last_turn.get('api_call_count', 1)} call(s) / {retry_cnt} retry")
+
+            c_l1, c_l2, c_l3, c_l4 = st.columns(4)
+            ttft = last_turn.get("ttft_ms")
+            c_l1.metric("Time to First Token (TTFT)", f"{ttft:.1f} ms" if isinstance(ttft, (int, float)) else "N/A (Buffered)")
+            gen_ms = last_turn.get("full_api_generation_ms")
+            c_l2.metric("Full Generation Time", f"{gen_ms:.1f} ms" if isinstance(gen_ms, (int, float)) else "N/A")
+            turn_ms = last_turn.get("total_turn_ms")
+            c_l3.metric("Total Turn Time", f"{turn_ms:.1f} ms" if isinstance(turn_ms, (int, float)) else "N/A")
+            prep_ms = last_turn.get("context_prep_ms")
+            c_l4.metric("Context Prep Time", f"{prep_ms:.1f} ms" if isinstance(prep_ms, (int, float)) else "N/A")
+
+            st.caption(f"Last turn timestamp: `{last_turn.get('timestamp', 'N/A')}` · Status: `{last_turn.get('status', 'unknown')}`")
         else:
-            with col_probe_status:
-                st.info("Click the button to run an active probe. Zero API calls are made on passive page load.")
+            st.info("ℹ️ No chat turns recorded in the current session yet. Ask a question or inspect a layout in the AI Assistant to observe live request lifecycle metrics.")
 
     # ---------------------------------------------------------------------------
     # TAB 3: SPICE Simulation Diagnostics
@@ -282,15 +310,12 @@ C1 outp 0 1n
     with tabs[3]:
         st.markdown("### 4.1 Configured Datasets & Caches")
 
-        dataset_targets = [
-            ("Synthetic Demonstration Benchmark", DATA_DIR / "sample" / "osiris_sample.csv", "Synthetic Heuristic (Formula-derived)"),
-            ("Synthetic Sample Backup Copy", DATA_DIR / "samples" / "osiris_sample.csv", "Synthetic Heuristic (Formula-derived)"),
-            ("ICLR-ADAPT Official Benchmark", RAW_DIR / "iclr_adapt" / "index.csv", "Official Academic Benchmark"),
-            ("OSIRIS Official Variants Archive", RAW_DIR / "osiris" / "variants.parquet", "Official Academic Benchmark"),
-        ]
+        copy_path = DATA_DIR / "samples" / "osiris_sample.csv"
+        dataset_targets = [(spec.name, spec.path, provenance) for spec, provenance in dataset_status()]
+        dataset_targets.append((f"{GENERATED_SAMPLE.name}, second copy", copy_path, inspect_dataset(GENERATED_SAMPLE, copy_path)))
 
         ds_rows = []
-        for label, path, origin in dataset_targets:
+        for label, path, provenance in dataset_targets:
             exists = path.is_file()
             size_str = f"{path.stat().st_size / 1024:.1f} KB" if exists and path.stat().st_size < 1024*1024 else (f"{path.stat().st_size / (1024*1024):.1f} MB" if exists else "N/A")
             row_count = "N/A"
@@ -313,8 +338,8 @@ C1 outp 0 1n
 
             ds_rows.append({
                 "Dataset Asset": label,
-                "Availability": "Cached locally" if exists else "Not cached locally",
-                "Data Origin": origin,
+                **status_text(provenance),
+                "Downloaded by this app": provenance.downloaded_at or "Not recorded",
                 "File Size": size_str,
                 "Rows": row_count,
                 "Columns": col_count,
@@ -322,7 +347,7 @@ C1 outp 0 1n
             })
 
         st.dataframe(pd.DataFrame(ds_rows), use_container_width=True, hide_index=True)
-        st.caption("Provenance Rule: Synthetic demonstration benchmarks and official academic datasets are strictly separated.")
+        st.caption("A file is called published benchmark data only when its SHA-256 equals that of the publisher's file. Generated data is never benchmark data.")
 
     # ---------------------------------------------------------------------------
     # TAB 5: ML Model Trust Diagnostics
@@ -361,7 +386,8 @@ C1 outp 0 1n
                 "Model Identifier": name,
                 "Trust Level": trust,
                 "Data Origin": status.get("data_origin", "unknown").capitalize(),
-                "Saved Evaluation": metric_summary,
+                "Saved test score": metric_summary,
+                "What the score means": status["evaluation_basis"],
                 "Influence on Ranking": ranking_perm,
                 "Permitted Uses": ", ".join(pol.get("permitted_uses", [])) or "None",
                 "Reason / Safeguard": pol.get("reason", "No policy reason specified."),
@@ -371,9 +397,9 @@ C1 outp 0 1n
 
         st.info(
             "🛡️ **Fail-Closed Safeguards Active:**\n"
-            "- **`layout_verification_classifier` is QUARANTINED:** Suffers from synthetic class-imbalance collapse; does NOT execute DRC/LVS.\n"
+            "- **`layout_verification_classifier` is QUARANTINED:** Trained on labels drawn at random and always predicts clean; does NOT execute DRC/LVS.\n"
             "- **`iclr_layout_geometry_predictor` is RESTRICTED:** Exhibited negative R² on test holdout; excluded from candidate ranking signals.\n"
-            "- **`osiris_electrical_performance_predictor` is EXPLORATORY:** Fitted to synthetic algebraic equations; not SPICE signoff."
+            "- **`osiris_electrical_performance_predictor` is EXPLORATORY:** Fitted to generated data; not SPICE results."
         )
 
     # ---------------------------------------------------------------------------

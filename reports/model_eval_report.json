@@ -1,7 +1,7 @@
 {
   "iclr_layout_geometry_predictor": {
     "model_file": "C:\\Users\\SHREYA\\OneDrive\\Desktop\\samsung project\\SiliconPilot-AI\\models\\saved_models\\iclr_layout_geometry_predictor_20261112_200704.joblib",
-    "dataset": "ICLR-ADAPT (Official 3,760 Observations)",
+    "dataset": "ICLR-ADAPT (published benchmark data)",
     "train_samples": 2990,
     "test_samples": 770,
     "metrics": {
@@ -41,11 +41,35 @@
         "mean_MAE": 3849.011338771519,
         "mean_RMSE": 6651.688208381703
       }
+    },
+    "data_origin": "benchmark",
+    "evaluation_basis": "Tested on held-out rows of the published dataset, split by this project. Nobody has independently validated the result.",
+    "label_correction": {
+      "corrected_on": "2026-12-25",
+      "previous_dataset": "ICLR-ADAPT (Official 3,760 Observations)",
+      "reason": "On 2026-12-25 the saved scores were reproduced to within rounding error with this dataset and the saved model file. Scores were not changed."
+    },
+    "data_provenance": {
+      "dataset_id": "iclr_adapt",
+      "name": "ICLR-ADAPT",
+      "origin": "benchmark",
+      "source": "https://github.com/xin-xi-xiao/ICLR-ADAPT",
+      "limitations": [
+        "The layouts were made by the ALIGN tool, not taken from silicon.",
+        "The 14nm and 65nm processes are mock PDKs.",
+        "G, C, L and DRC_total record ALIGN's own checks. They are not foundry DRC/LVS or electrical results.",
+        "Failed and incomplete runs are left out, so the data cannot show how often layout generation fails."
+      ],
+      "sha256": "fd747733c73ad23062d4f94bfb7ee47ecd758998253ac23de6bbc09067c05fd5",
+      "downloaded_at": null,
+      "rows_used": "all rows",
+      "origin_label": "Published benchmark data",
+      "origin_note": "This file is identical to the one its publisher released."
     }
   },
   "osiris_area_pex_predictor": {
     "model_file": "C:\\Users\\SHREYA\\OneDrive\\Desktop\\samsung project\\SiliconPilot-AI\\models\\saved_models\\osiris_area_pex_predictor_20261112_200705.joblib",
-    "dataset": "OSIRIS Official Parquet (89,108 Variants)",
+    "dataset": "OSIRIS variants table (published benchmark data)",
     "train_samples": 71179,
     "test_samples": 17914,
     "metrics": {
@@ -85,11 +109,34 @@
         "mean_MAE": 62.91725662492717,
         "mean_RMSE": 218.1527643737205
       }
+    },
+    "data_origin": "benchmark",
+    "evaluation_basis": "Tested on held-out rows of the published dataset, split by this project. Nobody has independently validated the result.",
+    "label_correction": {
+      "corrected_on": "2026-12-25",
+      "previous_dataset": "OSIRIS Official Parquet (89,108 Variants)",
+      "reason": "On 2026-12-25 the saved scores were reproduced to within rounding error with this dataset and the saved model file. Scores were not changed."
+    },
+    "data_provenance": {
+      "dataset_id": "osiris_variants",
+      "name": "OSIRIS variants table",
+      "origin": "benchmark",
+      "source": "https://huggingface.co/datasets/hardware-fab/osiris",
+      "limitations": [
+        "The layouts were made by the OSIRIS pipeline, not taken from silicon.",
+        "This table holds area and PEX scores only. Transistor sizes and simulation results are not in it.",
+        "PEX scores describe the published layouts. They are not extraction results for your layout."
+      ],
+      "sha256": "be761c3cfdeb40ee216745d80d8f7f41ca7b11fb90f4bd9cc7a8945f64cde532",
+      "downloaded_at": null,
+      "rows_used": "89,093 of 89,108 rows: rows without a target value are left out",
+      "origin_label": "Published benchmark data",
+      "origin_note": "This file is identical to the one its publisher released."
     }
   },
   "osiris_electrical_performance_predictor": {
     "model_file": "C:\\Users\\SHREYA\\OneDrive\\Desktop\\samsung project\\SiliconPilot-AI\\models\\saved_models\\osiris_electrical_performance_predictor_20261112_200705.joblib",
-    "dataset": "OSIRIS Sizing & QoS Benchmark",
+    "dataset": "OSIRIS-style generated sample (generated data)",
     "train_samples": 285,
     "test_samples": 139,
     "metrics": {
@@ -136,11 +183,34 @@
         "mean_MAE": 820987.6392179269,
         "mean_RMSE": 1305372.9296525463
       }
+    },
+    "data_origin": "synthetic",
+    "evaluation_basis": "Tested on held-out generated rows. The score shows only how well the model fits data that this project generated. Not benchmark performance.",
+    "label_correction": {
+      "corrected_on": "2026-12-25",
+      "previous_dataset": "OSIRIS Sizing & QoS Benchmark",
+      "reason": "On 2026-12-25 the saved scores were reproduced to within rounding error with this dataset and the saved model file. Scores were not changed."
+    },
+    "data_provenance": {
+      "dataset_id": "osiris_style_sample",
+      "name": "OSIRIS-style generated sample",
+      "origin": "synthetic",
+      "source": "data/sample/generate_sample.py in this project",
+      "limitations": [
+        "The rows are not part of the published OSIRIS dataset. Only some column names are similar.",
+        "Gain, GBW, phase margin, slew rate, CMRR, power and area come from simple equations with random noise.",
+        "The `drc_clean` and `lvs_verified` values are labels drawn at random, with fewer clean ones at large placement offsets. No DRC or LVS was run."
+      ],
+      "sha256": "fc7a5c0b43b0caf2ef9b1cbfbacc431b3b94cfd5295d8d3e146c387a2cee79d3",
+      "downloaded_at": null,
+      "rows_used": "424 of 500 rows: only rows with the generated clean label",
+      "origin_label": "Generated data",
+      "origin_note": "These rows come from equations and random numbers. They are not measurements, simulations or benchmark data."
     }
   },
   "layout_verification_classifier": {
     "model_file": "C:\\Users\\SHREYA\\OneDrive\\Desktop\\samsung project\\SiliconPilot-AI\\models\\saved_models\\layout_verification_classifier_20261112_200705.joblib",
-    "dataset": "OSIRIS Layout Verification",
+    "dataset": "OSIRIS-style generated sample (generated data)",
     "train_samples": 336,
     "test_samples": 164,
     "metrics": {
@@ -148,6 +218,29 @@
       "Precision": 0.8475609756097561,
       "Recall": 1.0,
       "F1": 0.9174917491749175
+    },
+    "data_origin": "synthetic",
+    "evaluation_basis": "Tested on held-out generated rows. The score shows only how well the model fits data that this project generated. Not benchmark performance.",
+    "label_correction": {
+      "corrected_on": "2026-12-25",
+      "previous_dataset": "OSIRIS Layout Verification",
+      "reason": "On 2026-12-25 the saved scores were reproduced to within rounding error with this dataset and the saved model file. Scores were not changed."
+    },
+    "data_provenance": {
+      "dataset_id": "osiris_style_sample",
+      "name": "OSIRIS-style generated sample",
+      "origin": "synthetic",
+      "source": "data/sample/generate_sample.py in this project",
+      "limitations": [
+        "The rows are not part of the published OSIRIS dataset. Only some column names are similar.",
+        "Gain, GBW, phase margin, slew rate, CMRR, power and area come from simple equations with random noise.",
+        "The `drc_clean` and `lvs_verified` values are labels drawn at random, with fewer clean ones at large placement offsets. No DRC or LVS was run."
+      ],
+      "sha256": "fc7a5c0b43b0caf2ef9b1cbfbacc431b3b94cfd5295d8d3e146c387a2cee79d3",
+      "downloaded_at": null,
+      "rows_used": "all rows",
+      "origin_label": "Generated data",
+      "origin_note": "These rows come from equations and random numbers. They are not measurements, simulations or benchmark data."
     }
   }
 }

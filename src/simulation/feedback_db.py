@@ -161,6 +161,20 @@ class FeedbackDatabase:
             if g_val < -100.0 or g_val > 250.0:
                 return False, f"Unphysical DC gain: {g_val} dB"
 
+        if finite_metrics.get("phase_margin_deg", 1.0) <= 0.0:
+            return False, f"Amplifier is unstable: phase margin {finite_metrics['phase_margin_deg']} deg"
+
+        if spice_results.get("bias_status") == "invalid":
+            return False, f"Invalid operating point: {spice_results.get('bias_issues')}"
+
+        # Results of the current metric method always state these, so they must be established.
+        # Records from before METRICS_REVISION existed keep their earlier rules.
+        if spice_results.get("metrics_revision"):
+            if "phase_margin_deg" not in finite_metrics:
+                return False, "Stability is not established: phase margin unavailable"
+            if spice_results.get("bias_status") != "valid":
+                return False, "Transistor operating regions were not checked"
+
         # Check analysis statuses
         statuses = spice_results.get("analysis_statuses")
         if not statuses and provenance and isinstance(provenance, dict):

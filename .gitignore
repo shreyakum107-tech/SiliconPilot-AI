@@ -133,6 +133,7 @@ temp_*.cir
 secrets.yaml
 secrets.json
 .streamlit/secrets.toml
+.streamlit/ai_provider.json
 credentials.json
 *.pem
 *.key

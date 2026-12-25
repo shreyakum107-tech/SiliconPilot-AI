@@ -1,5 +1,7 @@
 # SiliconPilot AI — Phase 2: Full Technical Audit & Validation Report
 
+> **Correction, 2026-12-25:** This older report calls the 500-row sample (`data/sample/osiris_sample.csv`) a benchmark or simulated data. It is generated data, made from equations and random numbers. Scores of the electrical model and the DRC classifier are not benchmark performance. See [PROJECT_ARCHITECTURE.md](../docs/PROJECT_ARCHITECTURE.md#31-data-provenance-srcdataprovenancepy).
+
 **System:** SiliconPilot AI — An AI-Assisted Analog IC Layout Analysis, Prediction and Optimization System  
 **Audit Date:** 2026-11-12  
 **Audit Target:** Demonstration Release (Target: 16 November 2026)  

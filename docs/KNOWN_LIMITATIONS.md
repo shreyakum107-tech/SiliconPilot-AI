@@ -32,7 +32,7 @@ The project maintains a declarative trust policy in `config/model_trust_policy.j
 ### 1.4. Area & PEX Predictor (`osiris_area_pex_predictor`)
 * **Status:** 🔵 **EXPLORATORY** (`permitted_uses: ["exploratory_analysis", "metadata_review"]`)
 * **Data Origin:** Official OSIRIS benchmark (`variants.parquet`, 89,108 variants).
-* **Limitations:** The model exhibits strong predictive correlation ($R^2 = 0.822$ on area, $R^2 = 0.914$ on mid-PEX score). However, the `pex_score` targets represent relative benchmark scores, not physical parasitic extraction netlists from user layouts.
+* **Limitations:** The model scores $R^2 = 0.822$ on area and $R^2 = 0.914$ on the mid-PEX score, but using the average of each circuit family gives the same scores. It therefore does not show that it can compare individual layouts. The `pex_score` targets represent relative benchmark scores, not physical parasitic extraction netlists from user layouts.
 
 ---
 

@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Tests](https://img.shields.io/badge/tests-113%20passed%2C%200%20failed-brightgreen.svg)](tests/)
 [![Architecture](https://img.shields.io/badge/EDA-ngspice%20C--API-orange.svg)](docs/PROJECT_ARCHITECTURE.md)
-[![Gemini](https://img.shields.io/badge/AI%20Copilot-Google%20Gemini-4285F4.svg)](dashboard/pages/ai_assistant.py)
+[![AI provider](https://img.shields.io/badge/AI%20provider-your%20choice-4285F4.svg)](dashboard/pages/ai_assistant.py)
 
-> **SiliconPilot AI** is an intelligent, local, computer-aided design (CAD) exploration cockpit and engineering assistant for Analog Integrated Circuit (IC) design. It combines fast parametric machine-learning surrogates, multiobjective Pareto sizing trade-off exploration, deterministic SPICE circuit simulation with worker process isolation, a unified conversational Gemini assistant for layout inspection, and comprehensive system health diagnostics.
+> **SiliconPilot AI** is an intelligent, local, computer-aided design (CAD) exploration cockpit and engineering assistant for Analog Integrated Circuit (IC) design. It combines fast parametric machine-learning surrogates, multiobjective Pareto sizing trade-off exploration, deterministic SPICE circuit simulation with worker process isolation, a conversational assistant that uses the AI provider you choose, and comprehensive system health diagnostics.
 
 ---
 
@@ -22,7 +22,7 @@
 9. [Virtual Environment Setup](#9-virtual-environment-setup)
 10. [Dependency Installation](#10-dependency-installation)
 11. [ngspice / KiCad Configuration](#11-ngspice--kicad-configuration)
-12. [Gemini & OpenAI API Configuration](#12-gemini--openai-api-configuration)
+12. [Choosing an AI Provider](#12-choosing-an-ai-provider)
 13. [Application Launch Instructions](#13-application-launch-instructions)
 14. [Testing & Verification](#14-testing--verification)
 15. [Visual Interface & Screenshots](#15-visual-interface--screenshots)
@@ -38,7 +38,7 @@
 Analog IC layout remains one of the most knowledge-intensive, iterative, and manual phases in semiconductor engineering. Small placement variations, routing asymmetries, and parasitic resistances/capacitances (PEX) can degrade circuit performance, compromise phase margin, or cause severe common-mode offset errors.
 
 **SiliconPilot AI** provides a unified engineering workbench where designers can:
-* Consult a conversational, multimodal Gemini AI assistant with in-composer layout attachments and follow-up memory.
+* Consult a conversational AI assistant, using your own provider and model, with in-composer layout attachments and follow-up memory.
 * Rapidly explore transistor sizing trade-offs ($W, L, M, N_{fingers}$) using surrogate models.
 * Evaluate candidate Pareto frontiers across gain, bandwidth, phase margin, and area.
 * Execute automated, deterministic SPICE simulations (AC frequency and transient) via an isolated C-API runner.
@@ -65,7 +65,7 @@ Designers face two critical bottlenecks:
 ---
 
 ## 4. Key Features
-* **Unified Conversational Copilot:** Real-time multi-turn chat powered by Google Gemini (`gemini-3.8-flash` / `gemini-3-flash-preview`), supporting in-composer attachments, thumbnail previews, and retry capabilities.
+* **Unified Conversational Copilot:** Real-time multi-turn chat with the provider and model you choose: Ollama on your own computer, Google Gemini or OpenAI. None is selected by default. Each message sends one request, with no automatic retry or switch to another model or provider. Supports in-composer attachments, thumbnail previews, consent for each image request, and a manual Retry button.
 * **Structured 6-Section Analog Review:** Enforces rigorous layout inspection (Layout Overview, Device Identification, Layout Strategy, Critical Vulnerabilities, Suggested Improvements, Verification Imperatives).
 * **System Health & Diagnostics:** 8 diagnostic sections covering Runtime, Host Hardware, AI Telemetry (active test button), SPICE Simulation (active smoke test), Datasets, Model Trust, EDA Tools, and Logs.
 * **Interactive Sizing & Surrogate Intelligence:** Real-time geometric and aspect ratio exploration for multi-finger transistors.
@@ -102,7 +102,7 @@ graph LR
 
     subgraph Execution ["Execution Layer"]
         ngspice["ngspice.dll (C-API)"]
-        APIs["Vision APIs (Gemini/OpenAI)"]
+        APIs["Chosen AI provider (Ollama/Gemini/OpenAI)"]
         Disk["Local Files (.gds, .cir, .rpt)"]
     end
 
@@ -129,7 +129,7 @@ graph LR
 * **Machine Learning:** Scikit-Learn, Joblib, NumPy, Pandas, Narwhals, PyArrow.
 * **Simulation Engine:** ngspice (Shared C-library via `ctypes` in isolated subprocess).
 * **Physical Layout Parsing:** `gdstk` (GDSII / OASIS layout geometry parsing).
-* **Multimodal AI:** Google Gemini API (`gemini-3.8-flash`) and OpenAI API (`gpt-6-astra`).
+* **AI providers (optional, user-selected):** Ollama (local), Google Gemini API and OpenAI API.
 * **Testing:** Pytest, pytest-subtests, AnyIO.
 
 ---
@@ -149,8 +149,8 @@ SiliconPilot-AI/
 │   ├── components/                 # Reusable UI widgets and badge renderers
 │   └── pages/                      # Native Streamlit application pages
 ├── data/                           # Data storage
-│   ├── raw/                        # Heavy benchmark caches (Git-ignored)
-│   └── sample/                     # Synthetic demonstration benchmarks (tracked)
+│   ├── raw/                        # Downloaded published datasets (Git-ignored)
+│   └── sample/                     # Generated sample, not benchmark data (tracked)
 ├── docs/                           # Comprehensive technical documentation
 │   ├── DEVELOPMENT_STATUS.md       # Implementation status and test log
 │   ├── INSTALLATION_GUIDE.md       # Step-by-step Windows setup guide
@@ -163,7 +163,7 @@ SiliconPilot-AI/
 │   ├── run_local.ps1               # Automated Windows launcher (KiCad setup)
 │   └── train_baseline_models.py    # Baseline model training and evaluation script
 ├── src/                            # Algorithmic core package
-│   ├── assistant/                  # Multimodal vision engines & providers
+│   ├── assistant/                  # AI providers, provider choice and key storage
 │   ├── data/                       # Dataset loaders and schema inspectors
 │   ├── eda/                        # GDSII, OASIS, LEF, DEF, and DRC parsers
 │   ├── models/                     # Model registry and policy enforcement
@@ -219,18 +219,18 @@ $env:PATH = "C:\Program Files\KiCad\9.0\bin;" + $env:PATH
 
 ---
 
-## 12. Gemini & OpenAI API Configuration
-The core workbench, local knowledge base, and SPICE simulation run **100% offline without API keys**.
+## 12. Choosing an AI Provider
+The workbench, local answers and SPICE simulation need no AI provider and no key. **Nothing is selected by default.**
 
-To enable image analysis of layout screenshots:
-1. Copy the secrets template:
-   ```powershell
-   Copy-Item .streamlit/secrets.example.toml .streamlit/secrets.toml
-   ```
-2. Add your API key to `.streamlit/secrets.toml`:
-   ```toml
-   GEMINI_API_KEY = "your_gemini_api_key_here"
-   ```
+Open **AI provider and model** on the assistant page, choose a provider and a model, and press **Use this provider**.
+
+| Provider | Key | Cost | Where your messages go |
+| :--- | :--- | :--- | :--- |
+| Ollama | None | No charge per request | They stay on this computer |
+| Google Gemini | Your own | Depends on your Google account | Google |
+| OpenAI | Your own | Billed by OpenAI | OpenAI |
+
+Keys entered in the app are saved in Windows Credential Manager, outside the project folder. AI answers are not verified results: check formulas and values, and use simulation for evidence. See [PROVIDER_SETUP.md](PROVIDER_SETUP.md) for details.
 
 ---
 
@@ -262,7 +262,7 @@ pytest
 | Page | Primary Purpose | Status |
 | :--- | :--- | :--- |
 | **1. Overview** | System telemetry, environment diagnostics, and quick navigation. | ✅ Operational |
-| **2. Dataset Explorer** | Distribution plots for benchmark and sample datasets. | ✅ Operational |
+| **2. Dataset Explorer** | Published and generated datasets, each with its origin and limitations. | ✅ Operational |
 | **3. Model Evaluation** | Model manifest viewer, test metrics, and policy statuses. | ✅ Operational |
 | **4. Layout Prediction** | Parametric transistor sizing input and surrogate estimation. | ✅ Operational |
 | **5. Candidate Studio** | Multi-objective trade-off comparison and Pareto ranking. | ✅ Operational |
@@ -280,10 +280,10 @@ The workbench implements a declarative trust policy in `config/model_trust_polic
 
 | Model Name | Origin | Evaluation Status | Permitted Operational Use |
 | :--- | :--- | :--- | :--- |
-| `layout_verification_classifier` | Synthetic sample | 🔴 **QUARANTINED** (Trivial majority collapse) | Strictly forbidden from inference. Does not verify DRC. |
+| `layout_verification_classifier` | Generated sample | 🔴 **QUARANTINED** (Trivial majority collapse) | Strictly forbidden from inference. Does not verify DRC. |
 | `iclr_layout_geometry_predictor` | ICLR-ADAPT benchmark | 🟡 **RESTRICTED** (Negative $R^2$ across targets) | Metadata review only; blocked from candidate ranking. |
-| `osiris_electrical_performance_predictor` | Synthetic equations | 🔵 **EXPLORATORY** (Algebraic polynomial fit) | Exploratory candidate generation with disclaimers. |
-| `osiris_area_pex_predictor` | OSIRIS benchmark | 🔵 **EXPLORATORY** ($R^2 = 0.914$ on mid-PEX) | Relative complexity estimation; not physical extraction. |
+| `osiris_electrical_performance_predictor` | Generated sample | 🔵 **EXPLORATORY** (Fitted to generated data) | Exploratory candidate generation with disclaimers. |
+| `osiris_area_pex_predictor` | OSIRIS benchmark | 🔵 **EXPLORATORY** (No better than the average of each circuit family) | Cannot compare individual layouts; not physical extraction. |
 
 ---
 

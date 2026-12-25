@@ -1,33 +1,57 @@
-# Vision Provider Setup
+# AI provider setup
 
-The text-only assistant does not require API credentials. Gemini and OpenAI are optional providers for user-requested image analysis.
+SiliconPilot is a bring-your-own-model application. Each user chooses a provider and model and supplies their own key where one is needed. Nothing is selected by default, and a key alone never activates a provider. Without a provider, the assistant answers from its built-in notes.
 
-## Environment variables
+## Choose a provider
 
-Set the relevant key in the environment that launches Streamlit:
+1. Open the **AI Engineering Assistant** page and expand **AI provider and model**.
+2. Choose Ollama, Google Gemini or OpenAI.
+3. For Gemini or OpenAI, paste your own API key and press **Save key**.
+4. Choose a model. The panel shows whether it supports images and how much text it can handle, or says that this is not confirmed.
+5. Press **Test connection** if you want to check it, then **Use this provider**.
 
-| Provider | Required variable | Default model |
+The choice is remembered in `.streamlit/ai_provider.json`. Git ignores this file, and it holds the provider name, the model name and the kind of place the key comes from, never the key. Choose **No AI** to stop using a provider.
+
+Anthropic Claude is planned but not available yet. A Claude subscription is not the same as Claude API access.
+
+## Ollama
+
+Ollama runs models on your own computer, so there is no key and no charge per request. After a model is installed, chat works without an internet connection.
+
+- SiliconPilot never downloads a model. Install one yourself, for example `ollama pull qwen3-vl:4b` (3.3 GB) for a model that reads images.
+- Only an Ollama address on this computer is accepted, and Ollama's cloud-hosted models are refused.
+- A text-only model cannot receive images. The app checks this with Ollama before sending.
+- Small local models make mistakes in analog design. Check their formulas and explanations.
+
+| Optional setting | Purpose | Default |
 |---|---|---|
-| Gemini | `GEMINI_API_KEY` | `gemini-3.8-flash` |
-| OpenAI | `OPENAI_API_KEY` | `gpt-6-astra` |
+| `SILICONPILOT_OLLAMA_URL` | Ollama address on this computer | `http://127.0.0.1:11434` |
+| `SILICONPILOT_OLLAMA_CONTEXT_TOKENS` | Context size to use. A larger one needs more memory | `8192` |
+| `SILICONPILOT_OLLAMA_TIMEOUT_SECONDS` | Longest wait for the next part of a reply | `300` |
 
-Optional model selectors are `SILICONPILOT_GEMINI_MODEL` and `SILICONPILOT_OPENAI_MODEL`. Optional per-million-token rates for cost estimation are `SILICONPILOT_GEMINI_INPUT_USD_PER_MILLION_TOKENS`, `SILICONPILOT_GEMINI_OUTPUT_USD_PER_MILLION_TOKENS`, `SILICONPILOT_OPENAI_INPUT_USD_PER_MILLION_TOKENS`, and `SILICONPILOT_OPENAI_OUTPUT_USD_PER_MILLION_TOKENS`. Cost remains unavailable unless required response usage and configured rates exist.
+## API keys
 
-For local deployments, Streamlit `secrets.toml` can provide the corresponding API key and model settings. Keep that file out of version control; never put keys in screenshots, exported reports, or application logs. The Overview/System information pages show configuration state without displaying secret values.
+- A key saved in the app goes to Windows Credential Manager for your Windows account. It is not written to the project folder, chat history, logs or diagnostics, and the app never shows it again.
+- **Remove saved key** deletes it. If that provider was selected, the app returns to **No AI**. It never switches to another key by itself: a key from a different place is used only after you press **Use this provider** again.
+- You can instead set `GEMINI_API_KEY` or `OPENAI_API_KEY` as an environment variable or in `.streamlit/secrets.toml`, which Git ignores. The app shows where it found a key. Remove such a key at its source. A key saved in the app is used first.
+- On systems other than Windows, use an environment variable or the settings file.
 
-Restart the app after changing its environment. The assistant page must list a provider as configured before it can be used. A successful configuration check is not a successful live request.
+Settings can also name a provider with `SILICONPILOT_VISION_PROVIDER` and a model with `SILICONPILOT_GEMINI_MODEL`, `SILICONPILOT_OPENAI_MODEL` or `SILICONPILOT_OLLAMA_MODEL`. A choice made in the app takes priority.
 
-## Consent and outbound data
+## What is sent
 
-The selected prompt, conversation context, and uploaded image bytes are sent to the chosen provider only when the user confirms the request. Compare mode sends the same selected input to both Gemini and OpenAI and requires explicit consent for both. Provider errors do not trigger a silent fallback. Use only material you are authorized to share and avoid confidential layout screenshots unless your organization allows that destination.
+- Each message sends one request to the selected provider. There is no automatic retry and no switch to another provider or model.
+- A request contains your message, up to eight recent messages and any images you agreed to send. Images need your consent for each request.
+- After a change of provider, earlier messages are not sent to the new one, and a failed question from before the change cannot be retried.
+- Greetings and thanks are answered locally.
+- **Test connection** looks up the model for Ollama and OpenAI without running it. For Gemini it sends one very small request, which counts toward your Google quota.
 
-## Endpoints and current documentation
+Google says free-tier Gemini content may be used to improve its products. Check each provider's data policy before you send proprietary designs.
 
-- Gemini uses the Interactions API: [Gemini API models](https://ai.google.dev/gemini-api/docs/models).
-- OpenAI uses the Responses API: [OpenAI models](https://developers.openai.com/api/docs/models) and [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses).
+## Adding a provider
 
-Provider behavior can change. As checked on 15 November 2026, Google's Gemini docs list `gemini-3.8-flash` as a current stable Flash model, while OpenAI lists `gpt-6-astra` as a current vision-capable model with Responses API support. Recheck the provider model catalog and data controls before external use.
+Write an adapter in `src/assistant/providers/` that extends `ChatProvider` in `base.py`, then add one entry to `CHAT_PROVIDERS` in `provider_factory.py`. The chat code does not change.
 
-Gemini's official pricing page says free-tier content may be used to improve products and paid-tier content is not used for that purpose. OpenAI's data-controls page says `/v1/responses` inputs are not used for training and default abuse-monitoring retention is up to 30 days; setting `store=false` addresses application-state storage and does not remove the separate abuse-monitoring policy. The current UI states these distinctions and also notes account-specific controls are not verified by SiliconPilot.
+## What has been tested
 
-The project uses a structured response schema and tests it with local provider fixtures. No live provider request was made during the current validation because this environment has no provider credentials configured. Verify model access, regional availability, quotas, pricing, and current API behavior on the provider account before a live demo.
+Automated tests use stand-in servers and fake keys. Ollama chat was also run live with `qwen2.5-coder:7b`. No live Gemini or OpenAI request was made, so check model access, quotas and prices on your own account.

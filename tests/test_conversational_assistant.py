@@ -37,7 +37,7 @@ def _analysis(provider: str, observation: str) -> VisualAnalysis:
 
 
 def test_common_conversation_intents_are_friendly_and_local():
-    chatbot = SiliconPilotChatbot()
+    chatbot = SiliconPilotChatbot(secrets={})
     assert chatbot.respond("hi!").startswith("Hey!")
     assert "Doing well" in chatbot.respond("How are you?")
     assert "I can explain" in chatbot.respond("What can you do?")
@@ -45,7 +45,7 @@ def test_common_conversation_intents_are_friendly_and_local():
 
 
 def test_short_engineering_followup_uses_recent_user_context():
-    chatbot = SiliconPilotChatbot()
+    chatbot = SiliconPilotChatbot(secrets={})
     history = [{"role": "user", "content": "I'm working on a differential pair."}]
     answer = chatbot.respond("matching", history=history)
     assert "Differential Pair" in answer

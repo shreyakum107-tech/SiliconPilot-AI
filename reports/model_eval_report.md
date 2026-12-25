@@ -1,9 +1,12 @@
 # SiliconPilot AI — ML Model Training & Evaluation Report
 
-Generated at: ""
+Trained on 2026-11-12. The generation time was not recorded.
+
+Dataset labels were corrected on 2026-12-25. Earlier versions named generated data as an OSIRIS benchmark. On 2026-12-25 the saved scores were reproduced to within rounding error with this dataset and the saved model file. Scores were not changed.
 
 ## Iclr Layout Geometry Predictor
-- **Dataset:** ICLR-ADAPT (Official 3,760 Observations)
+- **Dataset:** ICLR-ADAPT (published benchmark data)
+- **What the score means:** Tested on held-out rows of the published dataset, split by this project. Nobody has independently validated the result.
 - **Train / Test Split:** 2990 train / 770 test
 ### Metrics:
 ```json
@@ -48,8 +51,10 @@ Generated at: ""
 ```
 
 ## Osiris Area Pex Predictor
-- **Dataset:** OSIRIS Official Parquet (89,108 Variants)
+- **Dataset:** OSIRIS variants table (published benchmark data)
+- **What the score means:** Tested on held-out rows of the published dataset, split by this project. Nobody has independently validated the result.
 - **Train / Test Split:** 71179 train / 17914 test
+- **Comparison:** using each circuit family's average alone gives R² 0.8215 (area), 0.6121 (PEX low), 0.9137 (PEX mid) and 0.5030 (PEX high), almost the same as the model.
 ### Metrics:
 ```json
 {
@@ -93,7 +98,8 @@ Generated at: ""
 ```
 
 ## Osiris Electrical Performance Predictor
-- **Dataset:** OSIRIS Sizing & QoS Benchmark
+- **Dataset:** OSIRIS-style generated sample (generated data)
+- **What the score means:** Tested on held-out generated rows. The score shows only how well the model fits data that this project generated. Not benchmark performance.
 - **Train / Test Split:** 285 train / 139 test
 ### Metrics:
 ```json
@@ -145,7 +151,8 @@ Generated at: ""
 ```
 
 ## Layout Verification Classifier
-- **Dataset:** OSIRIS Layout Verification
+- **Dataset:** OSIRIS-style generated sample (generated data)
+- **What the score means:** Tested on held-out generated rows. The score shows only how well the model fits data that this project generated. Not benchmark performance.
 - **Train / Test Split:** 336 train / 164 test
 ### Metrics:
 ```json

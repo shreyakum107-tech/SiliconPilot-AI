@@ -15,11 +15,24 @@ from dataclasses import dataclass, asdict, field
 from typing import Optional, Dict, Any, Tuple
 import numpy as np
 
-from src.simulation.ngspice_runner import SimulationResult
+from src.simulation.ngspice_runner import WORKER_START_FAILED, SimulationResult
 from src.simulation.simulation_parser import ACSimulationData, TranSimulationData
 from src.utils.logger import get_logger
 
 logger = get_logger("src.simulation.simulation_metrics")
+
+# Stored with every result, so results from different metric definitions can be told apart.
+# 2: operating-point check, unwrapped signed phase margin, settling measured from the step.
+METRICS_REVISION = 2
+
+MIN_DEVICE_CURRENT_A = 1e-9  # below this a transistor is treated as cut off
+# Largest movement of a settled output late in the test window, relative to the output step.
+MAX_SETTLED_DRIFT = 0.002
+
+
+# Start of the status when the simulator itself did not start, for every analysis or for one of the two.
+NOT_SIMULATED = "Not simulated"
+PARTLY_SIMULATED = "Partly simulated"
 
 
 @dataclass
@@ -41,6 +54,17 @@ class ExtractedMetrics:
     simulator_identity: str = "ngspice"
     simulator_version: str = "46"
     notes: str = ""
+    # "valid": every transistor saturated; "invalid": at least one is not; "not_checked"
+    bias_status: str = "not_checked"
+    bias_issues: str = ""
+    # Unity-gain feedback stability from the phase margin: "stable", "unstable" or "unknown"
+    stability_status: str = "unknown"
+    metrics_revision: int = METRICS_REVISION
+
+    @property
+    def simulator_did_not_start(self) -> bool:
+        """True if no analysis ran, so nothing is known about the circuit."""
+        return self.convergence_status.startswith(NOT_SIMULATED)
 
     def to_dict(self) -> Dict[str, Any]:
         """Converts metrics to dictionary representation."""
@@ -85,6 +109,8 @@ class SimulationMetricsExtractor:
         tran_res = sim_result_tran if sim_result_tran is not None else sim_result
         if sim_result_tran is not None:
             analysis_statuses["tran"] = sim_result_tran.tran_status
+            if "worker" in sim_result_tran.analysis_statuses:
+                analysis_statuses.setdefault("worker", sim_result_tran.analysis_statuses["worker"])
 
         metric_provenance: Dict[str, str] = {}
 
@@ -144,14 +170,34 @@ class SimulationMetricsExtractor:
 
         # Check for non-convergence or solver failures
         if not sim_result.success or (sim_result_tran is not None and not sim_result_tran.success):
-            err_msg = sim_result.error_message or (sim_result_tran.error_message if sim_result_tran else "Solver failure")
-            conv_status = f"Failed: {err_msg}"
+            # What a finished run says about the circuit comes before a simulator that did not start.
+            failed = [run for run in (sim_result, tran_res) if not run.success]
+            about_circuit = [run for run in failed if run.failure_kind != WORKER_START_FAILED]
+            err_msg = next((run.error_message for run in about_circuit or failed if run.error_message), "Solver failure")
+            if about_circuit:
+                conv_status = f"Failed: {err_msg}"
+            elif sim_result.success or tran_res.success:
+                conv_status = f"{PARTLY_SIMULATED}: {err_msg}"
+            else:
+                conv_status = f"{NOT_SIMULATED}: {err_msg}"
         elif len(invalid_reasons) > 0:
             conv_status = f"Incomplete: {'; '.join(invalid_reasons)}"
         elif not (ac_requested or tran_requested or op_requested):
             conv_status = "Incomplete: No analyses requested"
         else:
             conv_status = "Converged"
+
+        # Small-signal and speed figures describe the intended amplifier only if every transistor
+        # is saturated. Otherwise withhold them, whatever numbers the solver produced.
+        bias_status, bias_issues = self._check_bias(sim_result)
+        if bias_status == "invalid":
+            ac_ok = False
+            tran_ok = False
+            if conv_status == "Converged":
+                conv_status = f"Invalid bias: {bias_issues}"
+        elif sim_result.unread_devices and conv_status == "Converged":
+            unread = ", ".join(name.upper() for name in sim_result.unread_devices)
+            conv_status = f"Incomplete: operating region not checked for {unread}"
 
         # 2. AC Metrics Extraction (Small-Signal)
         dc_gain_db = None
@@ -177,6 +223,9 @@ class SimulationMetricsExtractor:
 
         if tran_ok:
             slew_rate_v_per_us, settling_time_ns = self._extract_transient_metrics(tran_data)
+            if pm_deg is not None and pm_deg <= 0:
+                # An oscillating output has edges, but no slew rate or settling time.
+                slew_rate_v_per_us = settling_time_ns = None
             metric_provenance["slew_rate"] = "spice_transient_simulation" if slew_rate_v_per_us is not None else "unavailable"
             metric_provenance["settling_time"] = "spice_transient_simulation" if settling_time_ns is not None else "unavailable"
         else:
@@ -202,10 +251,27 @@ class SimulationMetricsExtractor:
         notes = []
         if p_note:
             notes.append(p_note)
-        if not ac_ok and ac_data:
+        if ac_ok and dc_gain_db is None:
+            notes.append("AC sweep starts above the dominant pole: DC gain, 3-dB frequency and phase margin unavailable")
+        elif ac_ok and gbw_hz is not None and pm_deg is None and ac_data.has_phase:
+            notes.append("Phase margin unavailable: phase at crossover is above its DC value (possible open-loop instability)")
+        if pm_deg is not None and pm_deg <= 0:
+            notes.append("Phase margin is not positive: the amplifier is unstable in unity-gain feedback")
+        if bias_status == "invalid":
+            notes.append(f"Gain, bandwidth, phase margin and speed withheld: {bias_issues}")
+        elif bias_status == "not_checked" and ac_ok:
+            notes.append("Transistor operating regions were not checked")
+        if tran_ok and settling_time_ns is None:
+            notes.append(f"Settling time unavailable: {self._measure_settling(tran_data)[1] or 'the amplifier is unstable'}")
+        if bias_status != "invalid" and not ac_ok and ac_data:
             notes.append(f"AC unavailable ({ac_data.error_message})")
-        if not tran_ok and tran_data:
+        if bias_status != "invalid" and not tran_ok and tran_data:
             notes.append(f"TRAN unavailable ({tran_data.error_message})")
+
+        if pm_deg is None:
+            stability_status = "unknown"
+        else:
+            stability_status = "stable" if pm_deg > 0 else "unstable"
 
         v_prov = "measured_op" if p_prov == "spice_op_simulation" else ("configured_supply_parameter" if p_prov.startswith("calculated") else "unavailable")
 
@@ -224,14 +290,42 @@ class SimulationMetricsExtractor:
             metric_provenance=metric_provenance,
             voltage_provenance=v_prov,
             notes="; ".join(notes) if notes else "Direct physical ngspice simulation vectors.",
+            bias_status=bias_status,
+            bias_issues=bias_issues,
+            stability_status=stability_status,
         )
+
+    @staticmethod
+    def _check_bias(sim_result: SimulationResult) -> Tuple[str, str]:
+        """Returns (bias_status, issues) from the simulated operating point of every MOSFET."""
+        if not sim_result.device_op:
+            return "not_checked", ""
+        issues = []
+        for name, op in sim_result.device_op.items():
+            if abs(op["id"]) < MIN_DEVICE_CURRENT_A:
+                issues.append(f"{name.upper()} cut off")
+            elif abs(op["vds"]) < abs(op["vdsat"]):
+                issues.append(f"{name.upper()} not saturated")
+        if issues:
+            return "invalid", ", ".join(issues)
+        return ("not_checked" if sim_result.unread_devices else "valid"), ""
 
     def _extract_ac_metrics(self, ac_data: ACSimulationData) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
         """
         Extracts DC Gain, GBW (0 dB frequency), Phase Margin, and 3-dB frequency.
+
+        GBW is the unity-gain (0 dB) crossover frequency. Phase margin is for unity feedback:
+        180 deg plus the unwrapped phase at crossover, relative to the DC phase (0 deg, or
+        180 deg for an inverting output). It is negative for an unstable loop, and if the gain
+        crosses 0 dB more than once it is the smallest margin of all crossings. Phase that has
+        risen above its DC value at crossover points to an unstable open loop (right-half-plane
+        pole), where phase margin does not indicate stability, so PM is None (unavailable).
+
         Enforces physical validity safeguards:
         - If no genuine bracketed 0 dB crossing exists, GBW and PM are None (unavailable).
         - If phase data is missing, PM is None (unavailable), not 0.0.
+        - If the gain is still changing at the lowest frequency, DC was not observed: DC gain,
+          3-dB frequency and PM are None (unavailable).
         - Never invents endpoint metrics when response does not cross 0 dB.
         """
         freqs = ac_data.frequencies
@@ -241,85 +335,114 @@ class SimulationMetricsExtractor:
         if len(freqs) == 0 or len(gains) == 0:
             return None, None, None, None
 
-        # DC Gain is gain at lowest frequency
-        dc_gain = float(gains[0])
+        log_freqs = np.log10(freqs)
+
+        # DC Gain is gain at lowest frequency, provided the response is flat there
+        dc_observed = self._is_flat_at_start(log_freqs, gains)
+        dc_gain = float(gains[0]) if dc_observed else None
 
         # 3-dB Bandwidth: frequency where gain drops to (dc_gain - 3.0)
-        target_3db = dc_gain - 3.0
-        idx_3db = np.where(gains <= target_3db)[0]
-        if len(idx_3db) > 0 and idx_3db[0] > 0:
-            i2 = idx_3db[0]
-            i1 = i2 - 1
-            f1, f2 = freqs[i1], freqs[i2]
-            g1, g2 = gains[i1], gains[i2]
-            log_f = np.log10(f1) + (target_3db - g1) / (g2 - g1 + 1e-12) * (np.log10(f2) - np.log10(f1))
-            f_3db = float(10**log_f)
-        else:
-            f_3db = None
+        f_3db = None
+        if dc_gain is not None:
+            target_3db = dc_gain - 3.0
+            idx_3db = np.where(gains <= target_3db)[0]
+            if len(idx_3db) > 0 and idx_3db[0] > 0:
+                i2 = idx_3db[0]
+                i1 = i2 - 1
+                g1, g2 = gains[i1], gains[i2]
+                log_f = log_freqs[i1] + (target_3db - g1) / (g2 - g1) * (log_freqs[i2] - log_freqs[i1])
+                f_3db = float(10**log_f)
 
-        # Unity Gain Bandwidth (0 dB crossing)
-        idx_ugb = np.where(gains <= 0.0)[0]
-        has_phase = getattr(ac_data, "has_phase", True) and len(phases) > 0 and len(phases) == len(freqs)
+        # Unity Gain Bandwidth: first 0 dB crossing, which must be bracketed by the sweep
+        gbw = None
+        pm = None
+        above = gains > 0.0
+        crossings = np.where(above[:-1] != above[1:])[0]
+        if above[0] and len(crossings) > 0:
+            fracs = gains[crossings] / (gains[crossings] - gains[crossings + 1])
+            steps = log_freqs[crossings + 1] - log_freqs[crossings]
+            gbw = float(10 ** (log_freqs[crossings[0]] + fracs[0] * steps[0]))
 
-        if len(idx_ugb) > 0 and idx_ugb[0] > 0:
-            i2 = idx_ugb[0]
-            i1 = i2 - 1
-            f1, f2 = freqs[i1], freqs[i2]
-            g1, g2 = gains[i1], gains[i2]
-
-            log_fu = np.log10(f1) + (0.0 - g1) / (g2 - g1 + 1e-12) * (np.log10(f2) - np.log10(f1))
-            gbw = float(10**log_fu)
-
-            if has_phase:
-                p1, p2 = phases[i1], phases[i2]
-                # Interpolate phase at unity gain frequency
-                frac = (log_fu - np.log10(f1)) / (np.log10(f2) - np.log10(f1) + 1e-12)
-                phase_fu = p1 + frac * (p2 - p1)
-
-                # Phase margin calculation
-                # Engineering convention: 180 deg - phase lag from DC
-                phase_dc = phases[0]
-                phase_lag = abs(phase_dc - phase_fu)
-                pm = max(0.0, 180.0 - phase_lag)
-            else:
-                pm = None
-        else:
-            # No genuine 0 dB crossing in the sweep range: GBW and PM are unavailable
-            gbw = None
-            pm = None
+            has_phase = getattr(ac_data, "has_phase", True) and len(phases) == len(freqs)
+            if has_phase and dc_observed:
+                # Simulators wrap phase into +/-180 deg, so unwrap before measuring the lag.
+                phase = np.degrees(np.unwrap(np.radians(phases)))
+                phase_dc = 180.0 * np.round(phase[0] / 180.0)
+                phase_at_crossings = phase[crossings] + fracs * (phase[crossings + 1] - phase[crossings])
+                margins = 180.0 + phase_at_crossings - phase_dc
+                if np.all(margins <= 180.0):
+                    pm = float(np.min(margins))
 
         return dc_gain, gbw, pm, f_3db
 
-    def _extract_transient_metrics(self, tran_data: TranSimulationData) -> Tuple[float, float]:
+    @staticmethod
+    def _is_flat_at_start(log_freqs: np.ndarray, gains: np.ndarray) -> bool:
+        """True if the gain changes by less than 0.5 dB/decade at the lowest frequency."""
+        if len(gains) < 2:
+            return False
+        return bool(abs(gains[1] - gains[0]) < 0.5 * (log_freqs[1] - log_freqs[0]))
+
+    def _extract_transient_metrics(self, tran_data: TranSimulationData) -> Tuple[Optional[float], Optional[float]]:
         """Extracts Slew Rate and Settling Time from step response."""
         t = tran_data.time_s
         vout = tran_data.vout_v
 
         if len(t) < 5:
-            return 0.0, 0.0
+            return None, None
 
         # Discrete derivative: dV / dt
         dt = np.diff(t)
         dv = np.diff(vout)
         valid = dt > 0
         if not np.any(valid):
-            return 0.0, 0.0
+            return None, None
 
         rates = np.abs(dv[valid] / dt[valid])  # Volts per second
         max_rate_v_per_s = float(np.max(rates))
         slew_rate_v_per_us = max_rate_v_per_s * 1e-6  # Convert to V/µs
 
-        # Settling time (within 2% of final value)
-        final_v = vout[-1]
-        threshold = 0.02 * abs(final_v) if abs(final_v) > 0.05 else 0.01
-        unsettled = np.where(np.abs(vout - final_v) > threshold)[0]
-        if len(unsettled) > 0:
-            last_unsettled_idx = unsettled[-1]
-            settling_time_ns = float(t[min(last_unsettled_idx + 1, len(t) - 1)] * 1e9)
-        else:
-            settling_time_ns = float(t[0] * 1e9)
-
+        settling_time_ns, _ = self._measure_settling(tran_data)
         return slew_rate_v_per_us, settling_time_ns
+
+    @staticmethod
+    def _measure_settling(tran_data: TranSimulationData) -> Tuple[Optional[float], Optional[str]]:
+        """
+        Measures the 2% settling time of the first input step.
+
+        Time runs from the start of the input step until the output stays within 2% of its own
+        step size around the final value, using only data before the input changes again.
+        Returns (settling_time_ns, None), or (None, reason) when it was not observed.
+        """
+        t, vin, vout = tran_data.time_s, tran_data.vin_v, tran_data.vout_v
+        moved = np.abs(vin - vin[0]) > 0.01 * np.ptp(vin) if np.ptp(vin) > 1e-6 else np.zeros(len(vin), bool)
+        if not np.any(moved):
+            return None, "no input step in the transient run"
+        start = max(int(np.argmax(moved)) - 1, 0)
+
+        # The input plateau ends where it first leaves its new level again.
+        level = vin[start + int(np.argmax(np.abs(vin[start:] - vin[0])))]
+        on_level = np.abs(vin - level) <= 0.01 * abs(level - vin[0])
+        plateau = start + int(np.argmax(on_level[start:]))
+        left = np.where(~on_level[plateau:])[0]
+        end = plateau + int(left[0]) if len(left) else len(t)
+        window = t[end - 1] - t[start]
+
+        final = float(np.mean(vout[start:end][t[start:end] >= t[end - 1] - 0.1 * window]))
+        out_step = final - vout[start]
+        in_step = level - vin[0]
+        if abs(out_step - in_step) > 0.1 * abs(in_step):
+            return None, "the output does not follow the input step"
+        outside = np.where(np.abs(vout[start:end] - final) > 0.02 * abs(out_step))[0]
+        settled = start + int(outside[-1]) + 1
+        # Demand a quiet second half, so that the final value is known and not still moving.
+        if settled >= end or t[settled] - t[start] > 0.5 * window:
+            return None, "the output did not settle within the test window"
+        # A slow tail also stays inside the 2% band, but its end value is not the final value.
+        position = (t[start:end] - t[start]) / window
+        earlier = float(np.mean(vout[start:end][(position >= 0.7) & (position <= 0.8)]))
+        if abs(final - earlier) > MAX_SETTLED_DRIFT * abs(out_step):
+            return None, "the output was still drifting at the end of the test window"
+        return float((t[settled] - t[start]) * 1e9), None
 
     def _extract_power_metrics(
         self,

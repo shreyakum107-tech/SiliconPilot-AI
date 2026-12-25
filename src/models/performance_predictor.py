@@ -14,6 +14,7 @@ from sklearn.multioutput import MultiOutputRegressor
 
 from config.settings import RANDOM_SEED
 from src.data.preprocessing import DataPreprocessor
+from src.data.provenance import UNKNOWN_PROVENANCE, shared_provenance
 from src.evaluation.model_evaluator import ModelEvaluator
 from src.models.model_registry import ModelRegistry
 from src.utils.logger import get_logger
@@ -34,6 +35,7 @@ class PerformancePredictor:
         self.target_names: list[str] = []
         self.feature_names: list[str] = []
         self.metrics_: Dict[str, Any] = {}
+        self.provenance_ = UNKNOWN_PROVENANCE
 
     def _build_model(self) -> Any:
         if self.algorithm == "rf":
@@ -55,6 +57,7 @@ class PerformancePredictor:
         y_test: pd.DataFrame,
     ) -> Dict[str, Any]:
         """Trains performance regression model and evaluates on test split."""
+        self.provenance_ = shared_provenance(X_train, X_test, y_train, y_test)
         self.feature_names = list(X_train.columns)
         self.target_names = list(y_train.columns) if isinstance(y_train, pd.DataFrame) else ["QoS_target"]
 
@@ -89,8 +92,9 @@ class PerformancePredictor:
             feature_names=self.feature_names,
             target_names=self.target_names,
             metrics=self.metrics_,
-            dataset_name="OSIRIS Analog Layouts",
-            description=f"Parasitic-aware electrical QoS predictor using {self.algorithm.upper()}",
+            dataset_name=self.provenance_.title,
+            data_provenance=self.provenance_,
+            description=f"Estimates electrical columns from sizing and placement using {self.algorithm.upper()}; does not run a simulation",
         )
         return str(path)
 

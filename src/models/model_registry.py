@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 import joblib
 
 from config.settings import MODEL_DIR
+from src.data.provenance import EVALUATION_BASIS, UNKNOWN, Provenance, policy_origin
 from src.models.model_policy import ModelTrustPolicy
 from src.utils.logger import get_logger
 
@@ -53,6 +54,7 @@ class ModelRegistry:
         metrics: Dict[str, Any] | None = None,
         dataset_name: str = "Unknown",
         description: str = "",
+        data_provenance: Provenance | None = None,
     ) -> Path:
         """
         Serializes the model, preprocessor, and saves metadata into the registry.
@@ -72,6 +74,11 @@ class ModelRegistry:
             "saved_at": timestamp,
         }
 
+        recorded = {}
+        if data_provenance is not None:
+            recorded = {"data_provenance": data_provenance.as_dict(), "evaluation_basis": data_provenance.evaluation_basis}
+            bundle.update(recorded)
+
         joblib.dump(bundle, artifact_path)
         logger.info(f"Model bundle saved to {artifact_path}")
 
@@ -85,6 +92,7 @@ class ModelRegistry:
             "feature_names": feature_names or [],
             "target_names": target_names or [],
             "description": description,
+            **recorded,
         }
         self._save_manifest()
         return artifact_path
@@ -133,9 +141,32 @@ class ModelRegistry:
     def get_model_status(self, model_name: str) -> Dict[str, Any]:
         """Return provenance and trust metadata separately from model bundles.
 
-        This read-only API preserves load_model()'s existing return type, keys,
-        and behavior. Status is informational in this stage and does not block
-        loading, inference, or optimization.
+        A model loses its permissions if its recorded training data does not match the policy, or if the policy
+        names benchmark or measured data and the model has no record of its training data.
+        load_model() and load_model_for_permitted_use() use this status to decide what may be loaded.
         """
-        return self._trust_policy.get_status(model_name)
+        status = self._trust_policy.get_status(model_name)
+        entry = self._manifest.get(model_name)
+        recorded = entry.get("data_provenance") if isinstance(entry, dict) else None
+        recorded_origin = recorded.get("origin") if isinstance(recorded, dict) else None
+        if isinstance(entry, dict) and (recorded is not None or status["data_origin"] in {"benchmark", "measured"}):
+            origin = policy_origin(recorded_origin)
+            if origin != status["data_origin"]:
+                # The policy describes other training data, so its approval does not cover this model.
+                blocked = status["trust_label"] in {"approved", "exploratory"}
+                status = {
+                    **status,
+                    "trust_label": "unapproved" if blocked else status["trust_label"],
+                    "approved": False,
+                    "permitted_uses": [],
+                    "data_origin": origin,
+                    "training_data": str(entry.get("dataset_name", "Unknown")),
+                    "reason": (
+                        "The model was trained on data of a different origin than the trust policy describes."
+                        if recorded is not None else "The model has no record of its training data."
+                    ),
+                }
+        # The recorded origin is more exact than the policy's name for it. An unhashable value counts as unknown.
+        basis = EVALUATION_BASIS.get(recorded_origin if isinstance(recorded_origin, str) else UNKNOWN, EVALUATION_BASIS[UNKNOWN])
+        return {**status, "evaluation_basis": basis}
 

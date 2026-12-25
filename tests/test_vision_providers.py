@@ -14,6 +14,7 @@ from src.assistant.providers.gemini_provider import GeminiVisionProvider
 from src.assistant.providers.openai_provider import OpenAIVisionProvider
 from src.assistant.providers.provider_factory import build_provider, configured_providers
 from src.assistant.vision import (
+    DEFAULT_GEMINI_MODEL,
     ImageInput,
     VisionAnalysisError,
     VisionAnalysisService,
@@ -135,7 +136,7 @@ def test_provider_configs_only_expose_configured_providers_and_factory_types():
         "SILICONPILOT_OPENAI_MODEL": "gpt-vision-alternative",
     })
     assert set(configs) == {"gemini", "openai"}
-    assert configs["gemini"].model == "gemini-3.8-flash"
+    assert configs["gemini"].model == DEFAULT_GEMINI_MODEL
     assert configs["openai"].model == "gpt-vision-alternative"
     assert isinstance(build_provider(configs["gemini"]), GeminiVisionProvider)
     assert isinstance(build_provider(configs["openai"]), OpenAIVisionProvider)
@@ -150,7 +151,7 @@ def test_gemini_request_and_response_are_normalized_and_keep_local_image_associa
         config, images, "Compare these layouts", comparison_requested=True,
         engineering_context={"circuit_topology": "differential pair"},
     )
-    assert body["model"] == "gemini-3.8-flash"
+    assert body["model"] == DEFAULT_GEMINI_MODEL
     assert body["store"] is False
     assert body["generation_config"]["max_output_tokens"] == config.max_output_tokens
     assert body["response_format"]["schema"]["required"]

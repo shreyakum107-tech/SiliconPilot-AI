@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
@@ -13,6 +14,10 @@ from urllib.parse import urlsplit
 import requests
 from PIL import Image, UnidentifiedImageError
 
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
 SUPPORTED_FORMATS = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
@@ -20,10 +25,11 @@ SUPPORTED_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 DEFAULT_MAX_IMAGES = 4
 DEFAULT_MAX_REQUEST_BYTES = 18 * 1024 * 1024
 DEFAULT_MAX_OUTPUT_TOKENS = 3000
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
 DEFAULT_OPENAI_MODEL = "gpt-6-astra"
 GEMINI_INTERACTIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/interactions"
 OPENAI_RESPONSES_ENDPOINT = "https://api.openai.com/v1/responses"
+OLLAMA_ADDRESS = "http://127.0.0.1:11434"
 
 
 class ImageValidationError(ValueError):
@@ -421,9 +427,13 @@ class VisionProviderConfig:
     input_price_per_million: float | None = None
     output_price_per_million: float | None = None
     image_detail: str = "original"
+    thinking_level: str = "low"
+    local_context_tokens: int = 8192  # Ollama only
 
     @property
     def is_configured(self) -> bool:
+        if self.provider == "ollama":  # runs on this computer, so there is no key
+            return bool(self.model and self.endpoint)
         if self.provider not in {"gemini", "openai", "openai_compatible"}:
             return False
         return bool(self.model and self.api_key)
@@ -434,6 +444,8 @@ class VisionProviderConfig:
             return "Google Gemini API"
         if self.provider == "openai":
             return "OpenAI API"
+        if self.provider == "ollama":
+            return "Ollama on this computer"
         if self.provider == "openai_compatible":
             host = urlsplit(self.endpoint).hostname or "configured endpoint"
             return f"OpenAI-compatible provider at {host}"
@@ -444,12 +456,47 @@ def _read_setting(
     env: Mapping[str, str], section: Mapping[str, Any], env_name: str, *secret_names: str
 ) -> str | None:
     raw = env.get(env_name)
-    if raw is None:
-        for name in secret_names:
-            raw = section.get(name)
-            if raw is not None:
+    if raw is None or not str(raw).strip():
+        names_to_check = (env_name, env_name.lower(), *secret_names)
+        for name in names_to_check:
+            val = section.get(name)
+            if val is not None and str(val).strip():
+                raw = val
                 break
     return str(raw).strip() if raw is not None and str(raw).strip() else None
+
+
+def _secrets_file_candidates() -> tuple[Path, ...]:
+    """Places to look for provider settings: the project folder first, then the current folder."""
+    project_root = Path(__file__).resolve().parents[2]
+    return (project_root / ".streamlit" / "secrets.toml", Path(".streamlit") / "secrets.toml")
+
+
+def load_provider_secrets() -> dict[str, Any]:
+    """Read provider settings from the first secrets file found, so every page uses the same ones."""
+    for path in _secrets_file_candidates():
+        if not path.is_file():
+            continue
+        try:
+            with open(path, "rb") as handle:
+                return tomllib.load(handle)
+        except (OSError, ValueError) as exc:
+            # The error type only: a parser message could quote the file.
+            logger.warning("Could not load secrets.toml (%s).", type(exc).__name__)
+            return {}
+    return {}
+
+
+def selected_provider_name(
+    environ: Mapping[str, str] | None = None, secrets: Mapping[str, Any] | None = None
+) -> str | None:
+    """The provider named in the settings, even one this version does not support. None when nothing is chosen."""
+    env = os.environ if environ is None else environ
+    section = dict(secrets or {})
+    if isinstance(section.get("vision_assistant"), Mapping):
+        section.update(section["vision_assistant"])
+    name = (_read_setting(env, section, "SILICONPILOT_VISION_PROVIDER", "provider") or "").lower().replace("-", "_")
+    return {"": None, "google": "gemini"}.get(name, name)
 
 
 def resolve_provider_config(
@@ -460,9 +507,12 @@ def resolve_provider_config(
 ) -> VisionProviderConfig:
     """Resolve one provider, with process environment values taking precedence."""
     env = os.environ if environ is None else environ
-    section: Mapping[str, Any] = {}
-    if secrets and isinstance(secrets.get("vision_assistant", {}), Mapping):
-        section = secrets.get("vision_assistant", {})
+    sec: dict[str, Any] = {}
+    if secrets:
+        sec.update(dict(secrets))
+        if isinstance(secrets.get("vision_assistant", {}), Mapping):
+            sec.update(secrets.get("vision_assistant", {}))
+    section: Mapping[str, Any] = sec
     configured_name = provider or _read_setting(env, section, "SILICONPILOT_VISION_PROVIDER", "provider")
     name = configured_name.lower().replace("-", "_") if configured_name else None
     if name == "google":
@@ -474,27 +524,39 @@ def resolve_provider_config(
         endpoint = GEMINI_INTERACTIONS_ENDPOINT
         input_rate = _optional_rate(_read_setting(env, section, "SILICONPILOT_GEMINI_INPUT_USD_PER_MILLION_TOKENS", "gemini_input_price_per_million"))
         output_rate = _optional_rate(_read_setting(env, section, "SILICONPILOT_GEMINI_OUTPUT_USD_PER_MILLION_TOKENS", "gemini_output_price_per_million"))
+        thinking_level = _read_setting(env, section, "SILICONPILOT_GEMINI_THINKING_LEVEL", "gemini_thinking_level") or "low"
     elif name == "openai":
         model = _read_setting(env, section, "SILICONPILOT_OPENAI_MODEL", "openai_model") or DEFAULT_OPENAI_MODEL
         key = _read_setting(env, section, "OPENAI_API_KEY", "openai_api_key")
         endpoint = OPENAI_RESPONSES_ENDPOINT
         input_rate = _optional_rate(_read_setting(env, section, "SILICONPILOT_OPENAI_INPUT_USD_PER_MILLION_TOKENS", "openai_input_price_per_million"))
         output_rate = _optional_rate(_read_setting(env, section, "SILICONPILOT_OPENAI_OUTPUT_USD_PER_MILLION_TOKENS", "openai_output_price_per_million"))
+        thinking_level = "low"
     elif name == "openai_compatible":
         model = _read_setting(env, section, "SILICONPILOT_VISION_MODEL", "model")
         key = _read_setting(env, section, "OPENAI_API_KEY", "api_key")
         endpoint = _read_setting(env, section, "SILICONPILOT_VISION_API_URL", "api_url") or "https://api.openai.com/v1/chat/completions"
         input_rate = _optional_rate(_read_setting(env, section, "SILICONPILOT_VISION_INPUT_USD_PER_MILLION_TOKENS", "input_price_per_million"))
         output_rate = _optional_rate(_read_setting(env, section, "SILICONPILOT_VISION_OUTPUT_USD_PER_MILLION_TOKENS", "output_price_per_million"))
+        thinking_level = "low"
+    elif name == "ollama":
+        model = _read_setting(env, section, "SILICONPILOT_OLLAMA_MODEL", "ollama_model")
+        key = None
+        endpoint = _read_setting(env, section, "SILICONPILOT_OLLAMA_URL", "ollama_url") or OLLAMA_ADDRESS
+        input_rate = output_rate = None
+        thinking_level = "low"
     else:
         return VisionProviderConfig(None, None, "", None)
 
+    default_timeout = 300.0 if name == "ollama" else 45.0  # a local model may first have to load from disk
+    timeout_setting = "SILICONPILOT_OLLAMA_TIMEOUT_SECONDS" if name == "ollama" else "SILICONPILOT_VISION_TIMEOUT_SECONDS"
+    timeout_name = "ollama_timeout_seconds" if name == "ollama" else "timeout_seconds"
     try:
-        timeout = float(env.get("SILICONPILOT_VISION_TIMEOUT_SECONDS", section.get("timeout_seconds", 45)))
+        timeout = float(env.get(timeout_setting, section.get(timeout_name, default_timeout)))
     except (TypeError, ValueError):
-        timeout = 45.0
+        timeout = default_timeout
     if not math.isfinite(timeout) or timeout <= 0:
-        timeout = 45.0
+        timeout = default_timeout
     max_images = _positive_int(env.get("SILICONPILOT_VISION_MAX_IMAGES", section.get("max_images")), DEFAULT_MAX_IMAGES, 1, 10)
     payload_limit_maximum = 19 if name == "gemini" else 100
     max_payload = _positive_int(
@@ -514,7 +576,8 @@ def resolve_provider_config(
         detail = "original"
     return VisionProviderConfig(
         name, model, endpoint, key, timeout, max_images, max_payload,
-        max_output_tokens, input_rate, output_rate, detail,
+        max_output_tokens, input_rate, output_rate, detail, thinking_level,
+        _positive_int(_read_setting(env, section, "SILICONPILOT_OLLAMA_CONTEXT_TOKENS", "ollama_context_tokens"), 8192, 2048, 131072),
     )
 
 

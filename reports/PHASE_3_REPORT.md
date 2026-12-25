@@ -1,5 +1,7 @@
 # SiliconPilot AI — Phase 3: Advanced Optimization & Layout Visualization Report
 
+> **Correction, 2026-12-25:** This older report calls the 500-row sample (`data/sample/osiris_sample.csv`) a benchmark or simulated data. It is generated data, made from equations and random numbers. Scores of the electrical model and the DRC classifier are not benchmark performance. See [PROJECT_ARCHITECTURE.md](../docs/PROJECT_ARCHITECTURE.md#31-data-provenance-srcdataprovenancepy).
+
 **Project Target Deadline:** 16 November 2026  
 **Phase:** Phase 3 — Multi-Objective Layout Optimization, Explainability & 2D Geometry Visualization  
 **Status:** Completed & Validated  

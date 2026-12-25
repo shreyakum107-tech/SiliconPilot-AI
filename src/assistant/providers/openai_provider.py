@@ -1,32 +1,105 @@
-"""OpenAI Responses API image-analysis REST adapter."""
+"""OpenAI Responses API REST adapter for chat and image analysis."""
 from __future__ import annotations
 
 import base64
-from typing import Any, Mapping, Sequence
+import json
+import time
+from typing import Any, Iterator, Mapping, Sequence
+from urllib.parse import quote
+
+import requests
 
 from ..vision import ImageInput, VisionAnalysisError, VisionProviderConfig, VisualAnalysis
 from .base import (
+    ANALOG_ENGINEERING_SYSTEM_INSTRUCTION,
     ANALYSIS_INSTRUCTIONS,
+    DEFAULT_IMAGE_QUESTION,
     ENGINEERING_RESPONSE_SCHEMA,
+    ChatProvider,
+    ModelCapabilities,
     build_user_prompt,
     complete_analysis,
+    history_messages,
+    new_session,
     post_json,
 )
 
+_SESSION = new_session()
 
-class OpenAIVisionProvider:
+
+class OpenAIVisionProvider(ChatProvider):
+    provider_id = "openai"
+    label = "OpenAI"
+
     def __init__(self, config: VisionProviderConfig) -> None:
         if config.provider != "openai" or not config.is_configured:
             raise VisionAnalysisError("OpenAI configuration requires OPENAI_API_KEY and a configured model.")
         self.config = config
+        self.session = _SESSION
+        self.chat_timeout = config.timeout_seconds
 
-    @property
-    def display_name(self) -> str:
-        return self.config.public_provider_name
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {str(self.config.api_key).strip()}"}
 
-    @property
-    def model_name(self) -> str:
-        return str(self.config.model)
+    def capabilities(self) -> ModelCapabilities:
+        # OpenAI's model page, checked 24 December 2026. Other models are not assumed to match it.
+        if self.model_name == "gpt-6-astra":
+            return ModelCapabilities(images=True, context_tokens=1_050_000, source="From OpenAI's model page, checked 24 December 2026.")
+        return ModelCapabilities()
+
+    def test_connection(self) -> dict[str, Any]:
+        """Look up the model with the user's key. The model is not run."""
+        started = time.perf_counter()
+        url = self.config.endpoint.rsplit("/", 1)[0] + "/models/" + quote(self.model_name, safe=":")
+        try:
+            response = self.session.get(url, headers=self._headers(), timeout=10.0, allow_redirects=False)
+        except (requests.RequestException, ValueError):
+            return self._test_result(started, error="Could not reach OpenAI. Check the internet connection and the API key")
+        if response.status_code != 200:
+            return self._test_result(started, error=self._http_error(response))
+        return self._test_result(started, message=f"OpenAI accepted the key and offers {self.model_name}. The model was not run.")
+
+    def _request(
+        self, history: Sequence[Mapping[str, Any]], user_text: str, attachments: Sequence[ImageInput],
+        system_instruction: str | None, telemetry: dict[str, Any],
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        content: list[dict[str, Any]] = [{"type": "input_text", "text": user_text.strip() or DEFAULT_IMAGE_QUESTION}]
+        for image in attachments:
+            encoded = base64.b64encode(image.data).decode("ascii")
+            content.append({
+                "type": "input_image", "image_url": f"data:{image.mime_type};base64,{encoded}", "detail": self.config.image_detail,
+            })
+        return self.config.endpoint, self._headers(), {
+            "model": self.model_name,
+            "instructions": system_instruction or ANALOG_ENGINEERING_SYSTEM_INSTRUCTION,
+            "input": [
+                *({"role": role, "content": text} for role, text in history_messages(history)),
+                {"role": "user", "content": content},
+            ],
+            "max_output_tokens": self.config.max_output_tokens,
+            "store": False,
+            "stream": True,
+        }
+
+    def _events(self, response: requests.Response) -> Iterator[tuple[str, str]]:
+        for line in response.iter_lines():
+            if not line.startswith(b"data: ") or line == b"data: [DONE]":
+                continue
+            event = json.loads(line[6:])
+            kind = event.get("type")
+            if kind in {"response.output_text.delta", "response.refusal.delta"}:
+                if event.get("delta"):
+                    yield "text", str(event["delta"])
+            elif kind == "response.completed":
+                yield "done", ""
+                return
+            elif kind == "response.incomplete":
+                reason = ((event.get("response") or {}).get("incomplete_details") or {}).get("reason")
+                yield ("cut_off", "") if reason == "max_output_tokens" else ("error", "OpenAI stopped the reply before it was complete")
+                return
+            elif kind in {"response.failed", "error"}:
+                yield "error", "OpenAI reported an error before the reply was complete"
+                return
 
     @staticmethod
     def build_request(

@@ -1,85 +1,71 @@
-# Vision provider setup
+# AI providers: architecture and image analysis
 
-SiliconPilot uses the official Gemini Interactions API or OpenAI Responses API through the existing `requests` dependency. No provider SDK is required. Keys are read from the Streamlit process environment or the ignored local `.streamlit/secrets.toml`; they are never included in the page, prompt, or logs. Provider selection is visible in the assistant, and an error never causes a provider switch.
+This document describes how the assistant connects to AI models. For setup steps, see [PROVIDER_SETUP.md](../PROVIDER_SETUP.md).
 
-## Supported models
+SiliconPilot is a bring-your-own-model application. Each user chooses a provider and a model and supplies their own key where one is needed. Nothing is selected by default. Without a provider, the assistant answers from its built-in notes.
 
-- Gemini defaults to `gemini-3.8-flash`, a current stable model listed in the Gemini API catalog as checked on 15 November 2026. Set `SILICONPILOT_GEMINI_MODEL` to change it. See the [Gemini model catalog](https://ai.google.dev/gemini-api/docs/models).
-- OpenAI defaults to `gpt-6-astra`, whose current model documentation lists image input and structured output support. Set `SILICONPILOT_OPENAI_MODEL` to use another supported vision model. See [OpenAI GPT-6 Astra](https://developers.openai.com/api/docs/models/gpt-6-astra).
+## Current providers
 
-Model IDs and API availability can change; a configured ID is not authenticated until a real request succeeds.
+| Provider | Status | Text chat | Images | Key | Requests go to |
+|---|---|---|---|---|---|
+| Ollama | Available | Yes | Only if Ollama reports that the model reads images | None | This computer only |
+| Google Gemini | Available | Yes | Yes for `gemini-3.8-flash`; "not confirmed" for other models | Your own | Google `generateContent` and `streamGenerateContent` |
+| OpenAI | Available | Yes | Yes for `gpt-6-astra`; "not confirmed" for other models | Your own | OpenAI Responses API with `store: false` |
+| Anthropic Claude | **Not implemented** | No | No | None | Nothing is sent. The app shows it as planned |
 
-## Configure in PowerShell
+All providers use the existing `requests` package. No provider SDK is installed.
 
-Use the project `.venv`. Enter the key through a secure prompt; do not paste it into Codex chat or save it in a script. The environment variables last only in this PowerShell process and child processes.
+Testing so far: Ollama text chat was run live with `qwen2.5-coder:7b`. No image model has been run with Ollama. Gemini and OpenAI were tested only against stand-in servers, so check access, quotas and prices on your own account.
 
-```powershell
-$secureApiKey = Read-Host "Gemini API key" -AsSecureString
-$keyPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureApiKey)
-try {
-    $env:GEMINI_API_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($keyPointer)
-}
-finally {
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($keyPointer)
-    Remove-Variable secureApiKey, keyPointer
-}
-$env:SILICONPILOT_VISION_PROVIDER = "gemini"
-$env:SILICONPILOT_GEMINI_MODEL = "gemini-3.8-flash"
-Set-Location "C:\Users\aakas\OneDrive\Desktop\samsung project\SiliconPilot-AI"
-.\scripts\run_local.ps1
-```
+## How it fits together
 
-For OpenAI, use the same secure prompt with `OPENAI_API_KEY`, then select the OpenAI model and provider:
+| Part | File | Job |
+|---|---|---|
+| Provider list | `src/assistant/providers/provider_factory.py` | `CHAT_PROVIDERS` holds the providers the app offers. `PLANNED_PROVIDERS` holds names shown as not available |
+| Shared interface | `src/assistant/providers/base.py` | `ChatProvider`: chat, connection test, and what the model can do |
+| Adapters | `ollama_provider.py`, `gemini_provider.py`, `openai_provider.py` in the same folder | Translate between the interface and each API |
+| Choice and keys | `src/assistant/provider_settings.py`, `credential_store.py` | Remember the choice, find the key, and store it in Windows Credential Manager |
+| Provider panel | `dashboard/components/provider_panel.py` | Choose a provider and model, save or remove a key, test the connection |
+| Chat | `dashboard/chat.py` | Answers greetings locally and sends other questions to the selected provider only |
 
-```powershell
-$secureApiKey = Read-Host "OpenAI API key" -AsSecureString
-$keyPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureApiKey)
-try {
-    $env:OPENAI_API_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($keyPointer)
-}
-finally {
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($keyPointer)
-    Remove-Variable secureApiKey, keyPointer
-}
-$env:SILICONPILOT_VISION_PROVIDER = "openai"
-$env:SILICONPILOT_OPENAI_MODEL = "gpt-6-astra"
-Set-Location "C:\Users\aakas\OneDrive\Desktop\samsung project\SiliconPilot-AI"
-.\scripts\run_local.ps1
-```
+To add a provider, write an adapter that extends `ChatProvider` and add one entry to `CHAT_PROVIDERS`.
 
-To use a different model, change the corresponding `SILICONPILOT_*_MODEL` value. To switch an already running application between configured providers, use the visible provider selector; it preserves the chat and images. If multiple keys are configured, no provider is chosen silently until the selector is used. The optional existing compatible endpoint can be selected with `SILICONPILOT_VISION_PROVIDER=openai_compatible`, `SILICONPILOT_VISION_MODEL`, `OPENAI_API_KEY`, and `SILICONPILOT_VISION_API_URL`.
+## Rules the code follows
 
-Remove process-local credentials when finished:
+- One message makes at most one model request. There is no automatic retry and no switch to another provider or model. Ollama also gets a local model lookup first, which does not run the model.
+- A key alone never activates a provider. A key from a different place is used only after the user accepts it.
+- The saved choice, `.streamlit/ai_provider.json`, holds the provider name, the model name and the kind of place the key comes from. It never holds the key, and Git ignores it.
+- After a change of provider, earlier messages are not sent to the new one.
+- Ollama must be on this computer. Its cloud-hosted models are refused, and SiliconPilot never downloads a model.
+- A reply that was cut off or interrupted is marked and never shown as complete.
 
-```powershell
-Remove-Item Env:GEMINI_API_KEY -ErrorAction SilentlyContinue
-Remove-Item Env:OPENAI_API_KEY -ErrorAction SilentlyContinue
-```
+## Images
 
-The project `.gitignore` excludes `.streamlit/secrets.toml`; keep credentials out of tracked files. A local secrets section can use provider-specific fields:
+- Images need consent for each request. The consent covers only the exact question, images, provider and model shown.
+- If a model is known to read text only, the images are not sent. If image support is not confirmed, the consent text says so.
+- A request includes the question, up to eight recent messages and the agreed images.
+- Images stay in the browser session. They are not saved to disk or included in exported reports.
+- Image answers are visual impressions. They are not measurements, DRC, LVS or parasitic extraction.
 
-```toml
-[vision_assistant]
-gemini_api_key = "<Gemini API key>"
-openai_api_key = "<OpenAI API key>"
-gemini_model = "gemini-3.8-flash"
-openai_model = "gpt-6-astra"
-```
+The chat accepts up to four images per message and 10 MB per file.
 
-## Limits, usage and pricing
+`SILICONPILOT_VISION_MAX_OUTPUT_TOKENS` sets the longest reply (3,000 tokens by default). Ollama replies are also limited to a third of the context size, which is 2,730 tokens by default.
 
-Defaults are four selected images, 18 MB maximum encoded request payload, 10 MB per uploaded file, 45 seconds per request, and 3,000 output tokens. Configure with `SILICONPILOT_VISION_MAX_IMAGES`, `SILICONPILOT_VISION_MAX_PAYLOAD_MB`, `SILICONPILOT_VISION_TIMEOUT_SECONDS`, and `SILICONPILOT_VISION_MAX_OUTPUT_TOKENS`. Gemini's current inline image request ceiling is 20 MB, so the default request cap stays below it. The application does not upload images to a separate file store and requests `store=false` from both APIs.
+## Structured image analysis
 
-When returned, input, output and total token usage, client-side latency, provider request ID and configured model are shown in the answer. Cost is not estimated by default. Optional per-million-token rates can be configured with `SILICONPILOT_GEMINI_INPUT_USD_PER_MILLION_TOKENS`, `SILICONPILOT_GEMINI_OUTPUT_USD_PER_MILLION_TOKENS`, or their `SILICONPILOT_OPENAI_*` equivalents. The app only labels a calculated value as an estimate, and omits it when cached or thinking tokens make the rate basis incomplete. These rates are user-supplied and should match the account, model, tier, date, and image billing rules; monitor the provider's own usage and billing page for authoritative charges.
+`src/assistant/vision.py` also contains an older service that returns image findings in fixed fields. The command-line script `scripts/evaluate_vision_providers.py` uses it. It supports Gemini (Interactions API), OpenAI, and one OpenAI-compatible address set with `SILICONPILOT_VISION_API_URL`. It does not support Ollama, and the chat page does not offer the OpenAI-compatible option.
 
-## Privacy and verification
+These settings apply to this service only:
 
-For every image request, review the provider disclosures and consent controls tied to that exact question, selected images, labels, model and entered engineering context. The request also includes up to eight recent conversation messages, which can contain prior assistant visual findings. Image bytes are sent only after pressing **Analyze selected images**; ordinary text chat never attaches selected images. After a request, images remain selected in session state but are not resent automatically; a new request requires the dedicated action and fresh consent.
+| Setting | Default |
+|---|---|
+| `SILICONPILOT_VISION_MAX_IMAGES` | 4 images per request |
+| `SILICONPILOT_VISION_MAX_PAYLOAD_MB` | 18 MB per request |
 
-- Gemini's Free tier may use submitted content to improve Google products; the Paid tier says content is not used for that purpose. SiliconPilot cannot detect your tier. `store=false` opts out of stored Interactions records but is not a promise of zero retention. See [Gemini pricing and data use](https://ai.google.dev/gemini-api/docs/pricing) and [Interactions retention](https://ai.google.dev/gemini-api/docs/interactions-overview#data-storage-retention).
-- OpenAI says API inputs and outputs are not used for training by default. Standard abuse-monitoring logs may retain content up to 30 days, subject to account controls. SiliconPilot sets `store=false` and cannot verify organization-specific retention settings. See [OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data).
-- The data policy of an OpenAI-compatible endpoint is unknown to SiliconPilot and must be reviewed separately.
+## Privacy
 
-Do not send proprietary images unless your organization permits the chosen provider and account tier.
+- **Ollama:** messages and images stay on this computer.
+- **Gemini:** Google says free-tier content may be used to improve its products. SiliconPilot cannot tell which tier your key has. See [Gemini pricing and data use](https://ai.google.dev/gemini-api/docs/pricing).
+- **OpenAI:** OpenAI says API data is not used for training by default and may be kept for abuse monitoring. See [OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data).
 
-There is no separate health request. To verify access, use a non-confidential test image, choose one provider in the UI, review its disclosure, consent, and submit one question. Only a successful authenticated response marks request connectivity as verified. Mocked tests do not verify API access.
+Do not send proprietary designs unless your organization permits the chosen provider and account.

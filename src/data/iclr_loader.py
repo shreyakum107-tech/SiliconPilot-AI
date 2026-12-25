@@ -1,25 +1,26 @@
 """
 ICLR-ADAPT Dataset Loader & Adapter — SiliconPilot AI
 Official repository: https://github.com/xin-xi-xiao/ICLR-ADAPT
+Every table it returns records its origin. See src/data/provenance.py.
 Handles acquiring, caching, parsing 35D vectors, and structuring ICLR-ADAPT observations.
 """
 from __future__ import annotations
 
 import json
-import os
-import urllib.request
 from pathlib import Path
 from typing import Any, Tuple
 
 import numpy as np
 import pandas as pd
 
-from config.settings import DATA_DIR, ICLR_ADAPT_DIR, RAW_DIR, SAMPLE_MODE
+from src.data.provenance import (
+    FALLBACK, ICLR_ADAPT, DatasetUnavailableError, Provenance, attach, download_dataset, limited, provenance_of, read_dataset, require_columns,
+)
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-ICLR_INDEX_URL = "https://raw.githubusercontent.com/xin-xi-xiao/ICLR-ADAPT/main/index.csv"
+REQUIRED_COLUMNS = ("circuit", "pdk", "normalized35", "Aeval", "Leq_signal", "Leq_power", "Ncut_intermetal", "L", "DRC_total")
 
 
 class ICLRAdaptLoader:
@@ -33,57 +34,41 @@ class ICLRAdaptLoader:
     """
 
     def __init__(self, raw_dir: Path | None = None, sample_mode: bool = False) -> None:
-        self.raw_dir = Path(raw_dir or (RAW_DIR / "iclr_adapt"))
-        self.raw_dir.mkdir(parents=True, exist_ok=True)
+        self.raw_dir = Path(raw_dir or ICLR_ADAPT.path.parent)
         self.index_file = self.raw_dir / "index.csv"
         self.sample_mode = sample_mode
         self._df: pd.DataFrame | None = None
 
     def download_if_missing(self, force: bool = False) -> Path:
-        """Download index.csv (~9 MB) if not already present."""
+        """Download index.csv (~9 MB) if not already present. With force, the existing file is kept under another name."""
         if self.index_file.exists() and not force:
-            logger.info(f"ICLR-ADAPT index.csv already exists at {self.index_file} ({self.index_file.stat().st_size:,} bytes)")
             return self.index_file
+        return download_dataset(ICLR_ADAPT, self.index_file, lambda path: require_columns(pd.read_csv(path, nrows=5), REQUIRED_COLUMNS))
 
-        logger.info(f"Downloading ICLR-ADAPT index.csv from {ICLR_INDEX_URL}...")
-        req = urllib.request.Request(ICLR_INDEX_URL, headers={"User-Agent": "SiliconPilot-AI/1.0"})
-        
-        temp_file = self.index_file.with_suffix(".tmp")
+    def load(self, nrows: int | None = None, *, download: bool = True, allow_fallback: bool = False) -> pd.DataFrame:
+        """Load and parse index.csv into a clean, feature-expanded DataFrame.
+
+        A missing file is downloaded, unless download is False. If that fails, this raises DatasetUnavailableError.
+        Only allow_fallback=True returns made-up rows instead, and they are labelled as fallback data.
+        """
+        self._df = None
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp, open(temp_file, "wb") as out_f:
-                total_bytes = 0
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    out_f.write(chunk)
-                    total_bytes += len(chunk)
-            
-            temp_file.replace(self.index_file)
-            logger.info(f"Successfully downloaded {total_bytes:,} bytes to {self.index_file}")
-            return self.index_file
-        except Exception as e:
-            if temp_file.exists():
-                temp_file.unlink()
-            logger.error(f"Failed to download ICLR-ADAPT index.csv: {e}")
+            if download:
+                self.download_if_missing()
+            stream, provenance = read_dataset(ICLR_ADAPT, self.index_file)
+        except DatasetUnavailableError:
+            if allow_fallback:
+                return self._generate_fallback_sample()
             raise
 
-    def load(self, nrows: int | None = None) -> pd.DataFrame:
-        """Load and parse the index.csv into a clean, feature-expanded DataFrame."""
-        if not self.index_file.exists():
-            try:
-                self.download_if_missing()
-            except Exception as e:
-                logger.warning(f"Could not download live index.csv ({e}). Checking for local sample...")
-                return self._generate_fallback_sample()
+        rows = 500 if self.sample_mode else nrows
+        df = pd.read_csv(stream, nrows=rows)
+        require_columns(df, REQUIRED_COLUMNS)
 
-        logger.info(f"Loading ICLR-ADAPT from {self.index_file}...")
-        df = pd.read_csv(self.index_file, nrows=nrows if not self.sample_mode else 500)
-        
         # Convert string representations of JSON/arrays into parsed arrays
-        df = self._parse_structured_columns(df)
+        df = attach(self._parse_structured_columns(df), limited(provenance, rows))
         self._df = df
-        logger.info(f"Loaded {len(df)} ICLR-ADAPT observations with {len(df.columns)} columns")
+        logger.info("Loaded %d rows: %s", len(df), provenance.title)
         return df
 
     def _parse_structured_columns(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -153,11 +138,12 @@ class ICLRAdaptLoader:
         else:
             raise ValueError(f"Unknown target_type: {target_type}")
 
-        return X, y, groups
+        provenance = provenance_of(df)
+        return attach(X, provenance), attach(y, provenance), groups
 
     def _generate_fallback_sample(self) -> pd.DataFrame:
-        """Generates realistic synthetic ICLR-ADAPT format data if offline."""
-        logger.info("Generating realistic local ICLR-ADAPT sample...")
+        """Makes up rows in the ICLR-ADAPT format. They are random numbers, not benchmark data."""
+        logger.warning("ICLR-ADAPT is not available. Made-up fallback rows are returned at the caller's request.")
         rng = np.random.default_rng(42)
         n = 300
         circuits = [f"OTA_{i}" for i in range(10)]
@@ -167,7 +153,7 @@ class ICLRAdaptLoader:
         pdk_choice = rng.choice(pdks, size=n)
         actions = rng.uniform(0.0, 1.0, size=(n, 35))
         
-        # Realistic correlations: area grows with sum of first 5 action coordinates
+        # Invented correlations: area grows with sum of first 5 action coordinates
         aeval = 100.0 + actions[:, :5].sum(axis=1) * 60.0 + rng.normal(0, 5, n)
         leq_sig = aeval * 2.1 + rng.normal(0, 10, n)
         leq_pwr = aeval * 5.4 + rng.normal(0, 20, n)
@@ -175,6 +161,7 @@ class ICLRAdaptLoader:
         drc_clean = rng.uniform(0, 1, n) > 0.3
         
         data = {
+            "data_origin": FALLBACK,
             "case_id": [f"case_{i:04d}" for i in range(n)],
             "circuit": circ_choice,
             "pdk": pdk_choice,
@@ -191,6 +178,10 @@ class ICLRAdaptLoader:
         df = pd.DataFrame(data)
         for i in range(35):
             df[f"action_norm_{i:02d}"] = actions[:, i]
+        attach(df, Provenance(
+            "iclr_adapt_fallback", "Made-up rows in the ICLR-ADAPT format", FALLBACK, "Random numbers from src/data/iclr_loader.py",
+            ("Circuit names, areas and check labels are invented.",),
+        ))
         self._df = df
         return df
 

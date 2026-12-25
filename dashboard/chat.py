@@ -2,28 +2,48 @@
 AI Engineering Assistant Engine — SiliconPilot AI
 Provides domain-specific technical explanations for Analog IC Layout,
 MOSFET design, DRC/LVS, parasitics, and inspects live trained models and optimization results.
-Powered by Google Gemini with offline local knowledge base fallback.
+Uses the AI provider the user selects. With none selected, it answers from a local knowledge base.
 """
 from __future__ import annotations
 
 from datetime import datetime
 import os
-from pathlib import Path
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+import time
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 
-from src.assistant.providers.gemini_provider import GeminiVisionProvider
-from src.assistant.vision import ImageInput, resolve_provider_config
+from src.assistant.provider_settings import ProviderSelection, connect, load_selection
+from src.assistant.routing import is_small_talk, normalize
+from src.assistant.vision import ImageInput, load_provider_secrets
 from src.models.model_registry import ModelRegistry
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# Local Conversational Routing & Classification
+# ---------------------------------------------------------------------------
+
+def is_local_conversational_turn(query: str, attachments: Sequence[Any] = ()) -> bool:
+    """
+    True when a message is handled locally with ZERO network/API calls: an empty message, or one
+    made up entirely of greetings, thanks, acknowledgements, farewells or help commands.
+    A message with images, or with anything else in it, is a question for the selected AI provider.
+    """
+    if attachments:
+        return False
+    return not normalize(query) or is_small_talk(query)
+
+
+# Compatibility alias
+is_conversational_greeting = is_local_conversational_turn
+
+
 class ChatTurnResult(str):
     """
-    String subclass holding response text and metadata for unified chat turns.
-    Preserves backwards compatibility with legacy string-asserting unit tests.
+    String subclass holding response text and comprehensive engineering telemetry.
+    Preserves backwards compatibility with string assertions in legacy tests.
     """
     text: str
     model: str
@@ -32,6 +52,14 @@ class ChatTurnResult(str):
     latency_ms: float
     timestamp: str
     error: Optional[str]
+    requested_model: str
+    actual_model: str
+    thinking_level: str
+    ttft_ms: Optional[float]
+    full_api_generation_ms: float
+    total_turn_ms: float
+    api_call_count: int
+    retry_count: int
 
     def __new__(cls, text: str, **kwargs: Any) -> ChatTurnResult:
         obj = super().__new__(cls, text)
@@ -42,6 +70,14 @@ class ChatTurnResult(str):
         obj.latency_ms = kwargs.get("latency_ms", 0.0)
         obj.timestamp = kwargs.get("timestamp", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         obj.error = kwargs.get("error", None)
+        obj.requested_model = kwargs.get("requested_model", obj.model)
+        obj.actual_model = kwargs.get("actual_model", obj.model)
+        obj.thinking_level = kwargs.get("thinking_level", "low")
+        obj.ttft_ms = kwargs.get("ttft_ms", None)
+        obj.full_api_generation_ms = kwargs.get("full_api_generation_ms", obj.latency_ms)
+        obj.total_turn_ms = kwargs.get("total_turn_ms", obj.latency_ms)
+        obj.api_call_count = kwargs.get("api_call_count", 0 if obj.source == "local" else 1)
+        obj.retry_count = kwargs.get("retry_count", 0)
         return obj
 
     def to_dict(self) -> dict[str, Any]:
@@ -53,6 +89,14 @@ class ChatTurnResult(str):
             "latency_ms": self.latency_ms,
             "timestamp": self.timestamp,
             "error": self.error,
+            "requested_model": self.requested_model,
+            "actual_model": self.actual_model,
+            "thinking_level": self.thinking_level,
+            "ttft_ms": self.ttft_ms,
+            "full_api_generation_ms": self.full_api_generation_ms,
+            "total_turn_ms": self.total_turn_ms,
+            "api_call_count": self.api_call_count,
+            "retry_count": self.retry_count,
         }
 
 
@@ -152,6 +196,7 @@ def _format_model_registry(registry: ModelRegistry) -> str | None:
             f"- **Model:** `{name}`",
             f"  - **Trust status:** `{trust}` · **Data origin:** `{status.get('data_origin', 'unknown')}`",
             f"  - **Training data:** {status.get('training_data', 'Unknown')}",
+            f"  - **What its score means:** {status.get('evaluation_basis', 'Not recorded')}",
         ])
         if trust == "quarantined":
             lines.append("  - **Engineering use:** quarantined; excluded from recommendations and ranking.")
@@ -175,59 +220,86 @@ def _format_model_registry(registry: ModelRegistry) -> str | None:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# SiliconPilotChatbot Class
+# ---------------------------------------------------------------------------
+
 class SiliconPilotChatbot:
     """
-    Conversational AI Engineering Assistant powered by Google Gemini,
-    with local domain-knowledge fallback when offline.
+    Conversational AI Engineering Assistant. It sends questions only to the AI provider the user
+    selected. It never picks a provider itself and never switches to another one after a failure.
     """
 
     def __init__(
         self,
         registry: ModelRegistry | None = None,
         secrets: Mapping[str, Any] | None = None,
+        selection: ProviderSelection | None = None,
     ) -> None:
         self.registry = registry or ModelRegistry()
-        self.secrets = secrets or self._load_secrets()
-        self.gemini_provider = self._init_gemini()
-
-    def _load_secrets(self) -> dict[str, Any]:
-        """Safely loads secrets from .streamlit/secrets.toml if present."""
-        secrets_path = Path(".streamlit/secrets.toml")
-        if secrets_path.exists():
-            try:
-                import tomllib
-                with open(secrets_path, "rb") as f:
-                    return tomllib.load(f)
-            except Exception as exc:
-                logger.warning(f"Could not load secrets.toml: {exc}")
-        return {}
-
-    def _init_gemini(self) -> Optional[GeminiVisionProvider]:
-        """Initializes GeminiVisionProvider if credentials are present."""
-        try:
-            config = resolve_provider_config(secrets=self.secrets, provider="gemini")
-            if config.is_configured:
-                return GeminiVisionProvider(config)
-        except Exception as exc:
-            logger.info(f"Gemini provider not configured: {exc}")
-        return None
+        self.secrets = load_provider_secrets() if secrets is None else secrets
+        self.selection = load_selection(self.secrets) if selection is None else selection
+        # provider_problem explains why the selected provider cannot be used. No other provider takes its place.
+        self.provider, self.provider_problem = connect(self.selection, self.secrets)
+        self.last_turn_telemetry: dict[str, Any] = {}
 
     @property
-    def is_gemini_active(self) -> bool:
-        return self.gemini_provider is not None
+    def is_ai_active(self) -> bool:
+        return self.provider is not None
 
     def test_connection(self) -> dict[str, Any]:
-        """Performs a live connectivity test against Gemini."""
-        if not self.gemini_provider:
+        """Checks the selected provider once."""
+        if self.provider is None:
+            message = self.provider_problem or "No AI provider is selected."
             return {
                 "status": "unconfigured",
-                "model": "None",
+                "model": self.selection.model or "None",
                 "latency_ms": 0.0,
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "error": "GEMINI_API_KEY is not configured.",
-                "message": "API key missing. Add GEMINI_API_KEY to .streamlit/secrets.toml.",
+                "error": message,
+                "message": message,
             }
-        return self.gemini_provider.test_connection()
+        return self.provider.test_connection()
+
+    def respond_stream(
+        self,
+        query: str,
+        history: list[dict[str, Any]] | None = None,
+        attachments: Sequence[ImageInput] = (),
+        *,
+        force_local: bool = False,
+    ) -> Iterator[str]:
+        """
+        Streaming response generator. Yields incremental string chunks.
+        Strictly routes conversational greetings and pleasantries locally with ZERO API calls.
+        Populates self.last_turn_telemetry upon completion.
+        """
+        q = (query or "").strip()
+        self.last_turn_telemetry = {}
+
+        # 1. Deterministic Local Routing: Zero API calls for conversational turns
+        if force_local or is_local_conversational_turn(q, attachments):
+            local_result = self._respond_local(q, history=history, attachments=attachments)
+            self.last_turn_telemetry = local_result.to_dict()
+            yield local_result.text
+            return
+
+        # 2. The selected AI provider. A failed request is reported as an error, never replaced by a local answer.
+        if self.is_ai_active:
+            telemetry: dict[str, Any] = {}
+            yield from self.provider.stream_chat_turn(
+                history=history or [],
+                user_text=q,
+                attachments=attachments,
+                telemetry_out=telemetry,
+            )
+            self.last_turn_telemetry = telemetry
+            return
+
+        # No usable AI provider: answer from the local knowledge base and label it as local
+        local_result = self._respond_local(q, history=history, attachments=attachments)
+        self.last_turn_telemetry = local_result.to_dict()
+        yield local_result.text
 
     def respond(
         self,
@@ -238,86 +310,160 @@ class SiliconPilotChatbot:
         force_local: bool = False,
     ) -> ChatTurnResult:
         """
-        Unified response method. Calls Gemini if configured, or falls back to local knowledge base.
+        Unified non-streaming response method returning ChatTurnResult.
+        Strictly routes conversational greetings and pleasantries locally with ZERO API calls.
         """
         q = (query or "").strip()
-        
-        # 1. If Gemini is available and not forced to local, invoke Gemini conversational API
-        if self.gemini_provider and not force_local:
-            result = self.gemini_provider.send_chat_turn(
+
+        # 1. Deterministic Local Routing: Zero API calls for conversational turns
+        if force_local or is_local_conversational_turn(q, attachments):
+            local_res = self._respond_local(q, history=history, attachments=attachments)
+            self.last_turn_telemetry = local_res.to_dict()
+            return local_res
+
+        # 2. The selected AI provider
+        if self.is_ai_active:
+            result = self.provider.send_chat_turn(
                 history=history or [],
                 user_text=q,
                 attachments=attachments,
             )
+            self.last_turn_telemetry = result
             return ChatTurnResult(
                 result["text"],
-                model=result.get("model", self.gemini_provider.model_name),
-                source="gemini",
+                model=result.get("actual_model", result.get("model", self.provider.model_name)),
+                source=self.provider.provider_id,
                 status=result.get("status", "success"),
                 latency_ms=result.get("latency_ms", 0.0),
                 timestamp=result.get("timestamp", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
                 error=result.get("error"),
+                requested_model=result.get("requested_model", self.provider.model_name),
+                actual_model=result.get("actual_model", self.provider.model_name),
+                thinking_level=result.get("thinking_level"),
+                ttft_ms=result.get("ttft_ms"),
+                full_api_generation_ms=result.get("full_api_generation_ms", result.get("latency_ms", 0.0)),
+                total_turn_ms=result.get("total_turn_ms", result.get("latency_ms", 0.0)),
+                api_call_count=result.get("api_call_count", 1),
+                retry_count=result.get("retry_count", 0),
             )
 
-        # 2. Local deterministic fallback (offline mode)
-        if not q and attachments:
+        local_res = self._respond_local(q, history=history, attachments=attachments)
+        self.last_turn_telemetry = local_res.to_dict()
+        return local_res
+
+    def _respond_local(
+        self,
+        q: str,
+        history: list[dict[str, Any]] | None = None,
+        attachments: Sequence[ImageInput] = (),
+    ) -> ChatTurnResult:
+        """Local deterministic fallback for conversational pleasantries, offline navigation, and help."""
+        local_model_name = "SiliconPilot Assistant (Local)"
+        small_talk = is_small_talk(q)
+
+        if self.provider_problem and (attachments or (q and not small_talk)):
+            text = f"⚠️ {self.provider_problem} Nothing was sent to any AI provider. Open **AI provider and model** above to fix this or choose another option."
+            return ChatTurnResult(text, model=local_model_name, source="local", status="warning", api_call_count=0)
+
+        if attachments:
             text = (
-                "⚠️ Gemini API key is not configured to inspect this image. "
-                "Add your `GEMINI_API_KEY` to `.streamlit/secrets.toml` to enable optical layout inspection."
+                "⚠️ The attached image was not inspected and was not sent anywhere, because no AI provider is selected. "
+                "Choose one that supports images under **AI provider and model** above."
             )
-            return ChatTurnResult(text, model="local-fallback", source="local", status="warning")
+            return ChatTurnResult(text, model=local_model_name, source="local", status="warning", api_call_count=0)
 
-        if not q:
+        if not normalize(q):
             return ChatTurnResult(
-                "Type a question about analog layout, circuits, model provenance, or simulation.",
-                model="local-knowledge-base", source="local", status="success",
+                "Type an analog IC question (e.g. matching, differential pairs, MOSFET regions) or attach a layout screenshot.",
+                model=local_model_name, source="local", status="success", api_call_count=0,
             )
 
-        normalized = re.sub(r"[^a-z0-9' ]+", " ", q.lower()).strip()
-        normalized = re.sub(r"\s+", " ", normalized)
+        clean = normalize(q)
 
-        # Friendly conversational intents (unit-test compatible)
-        if re.fullmatch(r"(hi|hello|hey|hiya|good morning|good afternoon|good evening)( there)?", normalized):
-            return ChatTurnResult("Hey! Welcome to SiliconPilot AI. What are we working on today?", model="local-knowledge-base", source="local")
-        if re.fullmatch(r"(how are you|how's it going|hows it going|how are things)( today)?", normalized):
-            return ChatTurnResult("Doing well, thanks! Ready to help with your analog layout work. What are you looking into?", model="local-knowledge-base", source="local")
-        if normalized in {"thanks", "thank you", "thx"}:
-            return ChatTurnResult("You're welcome. Let me know what you want to look at next.", model="local-knowledge-base", source="local")
-        if normalized in {"bye", "goodbye", "see you", "see you later"}:
-            return ChatTurnResult("See you later. I’ll be here when you want to continue the design discussion.", model="local-knowledge-base", source="local")
-        if any(phrase in normalized for phrase in ("what can you do", "what do you do", "your capabilities", "help me get started")):
+        # 1. Greetings (Hi, hello, hey, good morning, etc.)
+        if small_talk and (clean in {"hi", "hello", "hey", "hiya", "howdy", "heya", "yo", "good morning", "good afternoon", "good evening", "morning", "afternoon", "evening"} or any(clean.startswith(g + " ") for g in ("hi", "hello", "hey", "good morning", "good afternoon", "good evening"))):
             return ChatTurnResult(
-                "I can explain analog layout concepts, inspect uploaded layout screenshots with Gemini, "
-                "compare labelled alternatives, review model provenance, inspect supported EDA reports and netlists, and run explicit ngspice analyses. "
-                "Visual suggestions are hypotheses; DRC/LVS, connectivity, extracted parasitics, and silicon performance require their own evidence.",
-                model="local-knowledge-base", source="local"
+                "Hey! Welcome to SiliconPilot AI. How can I assist you with your analog IC design, layout matching, or simulation today?",
+                model=local_model_name, source="local", status="success", api_call_count=0,
             )
-        if normalized in {"who are you", "what is siliconpilot", "what is siliconpilot ai"}:
+
+        # 2. Pleasantries (How are you...)
+        if small_talk and (clean in {"how are you", "how are you doing", "how are you doing today", "how's it going", "hows it going", "how are things", "how do you do"}):
             return ChatTurnResult(
-                "SiliconPilot AI is a local analog IC engineering workbench for dataset exploration, exploratory model analysis, "
-                "layout screenshot discussion, read-only artifact inspection, and explicit ngspice simulation.",
-                model="local-knowledge-base", source="local"
+                "Doing well, thanks! Ready to help with your analog layout, matching structures, or simulation analysis. What are you working on?",
+                model=local_model_name, source="local", status="success", api_call_count=0,
             )
-        if re.search(r"\b(analy[sz]e|inspect|review)\b.*\b(layout|screenshot|image)\b", normalized):
+
+        # 3. Gratitude (Thanks, thank you)
+        if small_talk and (clean in {"thanks", "thank you", "thx", "many thanks", "thank you very much", "thanks a lot", "appreciate it"} or re.search(r"\b(thanks|thank you|thx|appreciate it)\b", clean)):
+            return ChatTurnResult(
+                "You're welcome! Let me know if you need any further circuit or layout guidance.",
+                model=local_model_name, source="local", status="success", api_call_count=0,
+            )
+
+        # 4. Acknowledgements (Ok, got it, understood, alright, sure)
+        if small_talk and (clean in {"ok", "okay", "got it", "ok got it", "okay got it", "understood", "all right", "alright", "sure", "sounds good", "great", "cool", "nice", "fine", "perfect", "noted", "roger", "clear", "yep", "yes", "no", "nope"} or any(clean.startswith(a + " ") for a in ("ok", "okay", "alright", "all right", "got it"))):
+            return ChatTurnResult(
+                "Understood. Let me know when you're ready for the next design step or analysis.",
+                model=local_model_name, source="local", status="success", api_call_count=0,
+            )
+
+        # 5. Farewells (Bye, goodbye)
+        if small_talk and (clean in {"bye", "goodbye", "see you", "see you later", "take care", "have a good day", "have a nice day", "talk to you later"} or any(clean.startswith(f + " ") for f in ("bye", "goodbye", "see you"))):
+            return ChatTurnResult(
+                "Goodbye! I'll be here whenever you want to continue your analog design or verification discussion.",
+                model=local_model_name, source="local", status="success", api_call_count=0,
+            )
+
+        # 6. Capabilities & Help
+        if small_talk and any(phrase in clean for phrase in ("what can you do", "what do you do", "your capabilities", "help me get started", "help", "commands", "menu")):
+            return ChatTurnResult(
+                "I am SiliconPilot AI, your Analog IC Layout and Design Automation Assistant. "
+                "I can explain analog layout concepts, inspect uploaded layout screenshots when you select an AI model that supports images, "
+                "compare labelled alternatives, review model provenance, inspect supported EDA reports and netlists, and run explicit ngspice analyses.\n\n"
+                "Key capabilities:\n"
+                "- **Analog Layout Guidance:** Common-centroid matching, interdigitation, dummy devices, guard rings, and WPE/LOD mitigation.\n"
+                "- **Circuit Physics:** MOSFET operating regions (triode vs saturation), subthreshold slope, velocity saturation, and small-signal parameters.\n"
+                "- **Multimodal Layout Review:** Inspect uploaded layout screenshots for symmetry, gradient cancellation, and parasitic risks.\n"
+                "- **Physical Verification & Simulation:** DRC/LVS concepts, trained model provenance, and SPICE validation workflows.\n\n"
+                "*Note: Visual inspections provide engineering hypotheses; foundry DRC/LVS and signoff extraction are required for tapeout.*",
+                model=local_model_name, source="local", status="success", api_call_count=0,
+            )
+
+        if clean in {"who are you", "what is siliconpilot", "what is siliconpilot ai"}:
+            return ChatTurnResult(
+                "SiliconPilot AI is an AI-assisted Analog IC Layout Engineering workbench providing design guidance, "
+                "exploratory model evaluation, multimodal layout inspection, and SPICE verification.",
+                model=local_model_name, source="local", status="success", api_call_count=0,
+            )
+
+        # Any other small talk, and a bare yes or no, gets a short acknowledgement and never a knowledge article
+        if small_talk or clean in {"yes", "yep", "no", "nope"}:
+            return ChatTurnResult(
+                "Understood. Let me know when you're ready for the next design step or analysis.",
+                model=local_model_name, source="local", status="success", api_call_count=0,
+            )
+
+        if re.search(r"\b(analy[sz]e|inspect|review)\b.*\b(layout|screenshot|image)\b", clean):
             return ChatTurnResult(
                 "Upload a PNG, JPG, or WEBP layout screenshot using the ➕ Attach button, then ask a specific question. "
                 "I can only make visual observations; screenshots do not establish DRC/LVS or electrical behavior.",
-                model="local-knowledge-base", source="local"
+                model=local_model_name, source="local", status="success", api_call_count=0,
             )
 
         # Model Registry inquiry
-        if any(w in q.lower() for w in ["model", "trained", "accuracy", "r2", "performance", "metric", "registry"]):
+        if any(w in clean for w in ["model", "trained", "accuracy", "r2", "performance", "metric", "registry"]):
             registry_response = _format_model_registry(self.registry)
             if registry_response:
-                return ChatTurnResult(registry_response, model="local-registry", source="local")
+                return ChatTurnResult(registry_response, model="local-registry", source="local", status="success", api_call_count=0)
 
-        # History-aware topic matching
+        # History-aware topic matching for offline knowledge base
         recent_user_text = " ".join(
             str(item.get("content", ""))
             for item in (history or [])[-8:]
             if item.get("role") == "user" and str(item.get("content", "")).strip()
         )
-        effective_query = f"{recent_user_text} {q.lower()}" if len(normalized.split()) <= 5 else q.lower()
+        effective_query = f"{recent_user_text} {clean}" if len(clean.split()) <= 5 else clean
 
         best_match = None
         best_score = 0
@@ -329,10 +475,10 @@ class SiliconPilotChatbot:
 
         if best_match and best_score > 0:
             content = f"### 📘 {best_match['title']}\n\n{best_match['content']}\n\n*Source: SiliconPilot Engineering Knowledge Engine*"
-            return ChatTurnResult(content, model="local-knowledge-base", source="local")
+            return ChatTurnResult(content, model=local_model_name, source="local", status="success", api_call_count=0)
 
         return ChatTurnResult(
             "I can help with analog layout, matching, routing, model provenance, imported EDA evidence, and ngspice workflows. "
             "Tell me the circuit or design issue you are working on, and I'll keep the answer focused.",
-            model="local-knowledge-base", source="local"
+            model=local_model_name, source="local", status="success", api_call_count=0,
         )

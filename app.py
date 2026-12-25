@@ -57,7 +57,7 @@ page = st.navigation(
                 title="Dataset Explorer",
                 url_path="datasets",
                 icon=":material/database:",
-                help="Inspect the ICLR-ADAPT and OSIRIS benchmark datasets, their statistics, and schema quality.",
+                help="Inspect the published ICLR-ADAPT and OSIRIS data and the generated sample, each with its origin and limitations.",
             ),
             st.Page(
                 layout_prediction.render,
@@ -94,7 +94,7 @@ page = st.navigation(
                 title="System Health & Diagnostics",
                 url_path="system",
                 icon=":material/health_and_safety:",
-                help="Check runtime health, live Gemini API and ngspice connectivity probes, model trust categories, and diagnostic telemetry.",
+                help="Check runtime health, AI provider and ngspice connection tests, model trust categories, and diagnostic telemetry.",
             ),
         ],
     },

@@ -10,12 +10,14 @@
 
 | Subsystem | Feature / Capability | Implementation Status | Validation Confidence |
 | :--- | :--- | :--- | :--- |
-| **Assistant** | Unified Gemini Conversational Assistant | ✅ Operational | High (ChatGPT-style bubbles, staged attachments, retry) |
+| **Assistant** | Conversational Assistant with User-Selected Provider | ✅ Operational | Ollama text chat tested live with one model; Gemini and OpenAI chat tested with mock servers only |
+| **Assistant** | Provider and Key Settings | ✅ Operational | Tested (nothing selected by default; keys in Windows Credential Manager) |
+| **Assistant** | Anthropic Claude Provider | Not started | Not available in the app |
 | **Assistant** | Multimodal Layout Review (PNG/JPG/JPEG/WEBP) | ✅ Operational | High (In-composer staging, inline base64, WEBP support) |
 | **Assistant** | Analog IC Review Schema (6-Section System) | ✅ Operational | High (Enforced via system instruction & prompt) |
-| **Assistant** | Dynamic Failover & Demand Spike Protection | ✅ Operational | High (Automated fallback to gemini-3-flash-preview) |
+| **Assistant** | One Request per Message | ✅ Operational | Tested with a mock server (no second model or automatic retry; failed requests show an error with a manual Retry button) |
 | **Diagnostics** | System Health & Diagnostics (8 Sections, 7 Tabs) | ✅ Operational | High (Passive hardware/OS/runtime telemetry) |
-| **Diagnostics** | Active Gemini API Probe Button | ✅ Operational | High (Live latency, model status, and error guidance) |
+| **Diagnostics** | Selected Provider Connection Test | ✅ Operational | Tested with mock servers; Ollama also tested live |
 | **Diagnostics** | Active ngspice Simulation Smoke Test Button | ✅ Operational | High (Real RC testbench via C-API with 8.3 scratch path) |
 | **Dashboard** | 8 Native Streamlit Pages (Assistant Landing Page) | ✅ Operational | High (Browser & import smoke-tested) |
 | **Simulation** | ngspice Shared Library C-API Runner | ✅ Operational | High (100% test coverage; worker isolated) |
@@ -52,7 +54,7 @@ SKIPPED [1] tests\test_stage4_minimal_ngspice.py:17: Set NGSPICE_DLL for the env
 
 ### Test Suite Distribution:
 1. `tests/test_conversational_assistant.py`: Assistant dialogue heuristics and multi-turn context.
-2. `tests/test_unified_gemini_diagnostics.py`: Unified Gemini conversational turns, connection probe telemetry, 503 fallback, string-compatible ChatTurnResult, WEBP normalization, and hardware diagnostics.
+2. `tests/test_unified_gemini_diagnostics.py`: Unified Gemini conversational turns, connection probe telemetry, one request after a 503 error, string-compatible ChatTurnResult, WEBP normalization, and hardware diagnostics.
 3. `tests/test_dashboard_trust_labels.py`: UI provenance labels and quarantine enforcement.
 4. `tests/test_eda_inspection.py`: GDSII, OASIS, LEF, DEF, and DRC report parsers.
 5. `tests/test_model_policy.py`: Model trust schema validation and fail-closed policy checks.
@@ -61,6 +63,9 @@ SKIPPED [1] tests\test_stage4_minimal_ngspice.py:17: Set NGSPICE_DLL for the env
 8. `tests/test_phase4_simulation.py`: End-to-end netlist generation, AC/transient simulation, and SQLite logging.
 9. `tests/test_pipeline.py`: End-to-end data loader, preprocessing, and optimizer pipeline.
 10. `tests/test_vision_providers.py`: Gemini and OpenAI provider request/response normalization.
+11. `tests/test_provider_selection.py`: Provider choice, API key storage and removal, OpenAI chat against a mock server, and the provider panel.
+12. `tests/test_ollama_provider.py`: Ollama chat, model and image checks, and failures against a mock server.
+13. `tests/test_data_provenance.py`: Origin labels, missing and failed downloads, training data records, and the pages that show them.
 
 ---
 

@@ -1,71 +1,88 @@
-"""Google Gemini Interactions API and Conversational REST adapter."""
+"""Google Gemini Interactions API and Conversational REST adapter with SSE Streaming."""
 from __future__ import annotations
 
 import base64
 from datetime import datetime
 import json
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 import requests
 
+from ..routing import is_small_talk
 from ..vision import ImageInput, VisionAnalysisError, VisionProviderConfig, VisualAnalysis
 from .base import (
+    ANALOG_ENGINEERING_SYSTEM_INSTRUCTION,
     ANALYSIS_INSTRUCTIONS,
+    CONVERSATIONAL_GREETING_SYSTEM_INSTRUCTION,
+    DEFAULT_IMAGE_QUESTION,
     ENGINEERING_RESPONSE_SCHEMA,
+    ChatProvider,
+    ModelCapabilities,
     build_user_prompt,
     complete_analysis,
+    cut_off_notice,
+    new_session,
     post_json,
+    redact,
 )
 
-ANALOG_ENGINEERING_SYSTEM_INSTRUCTION = """You are SiliconPilot AI, a Senior Analog IC Design Automation and Layout Engineering Assistant.
-You provide technical, physically accurate, and design-rule-aware guidance on Analog IC layout, circuit design, physical verification (DRC/LVS), parasitic effects (PEX), and SPICE simulation.
-
-Your core domain expertise includes:
-- MOSFET device physics: short-channel effects, subthreshold slope, velocity saturation, mobility degradation, WPE (Well Proximity Effect), LOD (Length of Diffusion / STI stress).
-- Critical analog matching structures: Differential pairs, current mirrors, cascode bias networks, R-2R ladders.
-- Layout symmetry & gradient cancellation: Common-centroid (2D centroid cancellation), interdigitation (1D gradient cancellation, e.g. ABBA), dummy poly/diffusion strips to mitigate optical proximity effects (OPE) and boundary etch variations, identical orientation (0° or 180°) to cancel piezoresistive stress.
-- Substrate & noise isolation: Guard rings (majority/minority carrier collection), separate quiet analog vs noisy digital substrate taps, deep N-well isolation.
-- Interconnect & parasitics (PEX): Lateral coupling capacitance (cross-talk), plate/fringe capacitance, sheet resistance, IR drop on thin metals (M1-M3), electromigration (EM) limits, high-speed routing on thick top metals.
-- Physical Verification: DRC rule interpretation (min width/spacing, antenna ratios, density rules), LVS netlist-to-layout graph isomorphism, soft connects, floating wells.
-- SPICE simulation: AC open-loop frequency response (Av, GBW, PM, gm/Id methodology), transient step response (slew rate, settling time), pole-splitting (Miller Cc compensation).
-
-When analyzing uploaded layout or circuit screenshots:
-Structure your response using these clear engineering headings:
-### 1. 👁️ Visible Observations
-State strictly what can be optically seen: device topologies, symmetry patterns, interdigitation order (e.g. ABBA), presence/absence of dummy devices, visible guard rings, routing orientation, layer contours.
-
-### 2. ⚠️ Potential Engineering Issues & Risks
-Explain potential risks indicated by the visible layout: systematic gradient mismatch, WPE/LOD delta, parasitic cross-coupling, asymmetric routing capacitance, gate resistance (Rg) loading, or missing substrate taps.
-
-### 3. 🛠️ Recommended Modifications
-Suggest concrete, actionable layout improvements: common-centroid floorplans, dummy device additions, cross-quad arrangements, matched routing line lengths, or shielding.
-
-### 4. ⚖️ Expected Benefits & Trade-offs
-Detail the electrical improvements (e.g., lower input offset voltage, reduced 1/f noise, higher CMRR/PSRR) alongside physical costs (e.g., increased silicon area, routing complexity, extra parasitic capacitance).
-
-### 5. 🔍 Required Physical Verification & Simulation
-Explicitly identify what must be verified externally. Note that an optical screenshot cannot verify electrical connectivity, sub-micron DRC rules, LVS correctness, or exact extracted R/C values. Mandate running foundry DRC/LVS decks and post-layout PEX SPICE simulations.
-
-### 6. 📊 Confidence & Optical Limitations
-Provide qualitative confidence (Low / Medium / High) and state any optical limitations (e.g., inability to resolve transparent via stacks, layer color ambiguity, zoom resolution).
-
-When answering general text questions, greetings, or follow-ups:
-Respond conversationally, concisely, and with technical depth. If the user refers to previously uploaded images, use that prior context intelligently. Never claim that optical inspection guarantees DRC/LVS pass or silicon validation."""
+# ---------------------------------------------------------------------------
+# Reusable HTTP Session with Connection Pooling
+# ---------------------------------------------------------------------------
+_SHARED_SESSION: Optional[requests.Session] = None
 
 
-class GeminiVisionProvider:
+def get_shared_gemini_session() -> requests.Session:
+    """Return reusable HTTP session for connection pooling and lower TTFT."""
+    global _SHARED_SESSION
+    if _SHARED_SESSION is None:
+        _SHARED_SESSION = new_session()
+    return _SHARED_SESSION
+
+
+# ---------------------------------------------------------------------------
+# Routing Helper: Greeting vs Technical
+# ---------------------------------------------------------------------------
+
+def is_conversational_greeting(text: str) -> bool:
+    """True only for pure greetings, pleasantries and acknowledgements."""
+    return is_small_talk(text)
+
+
+# ---------------------------------------------------------------------------
+# Gemini Provider Implementation
+# ---------------------------------------------------------------------------
+
+def _http_error_message(status: int) -> str:
+    """Plain message for a failed request. Response bodies are never shown because they can echo a credential."""
+    if status in {401, 403}:
+        return f"Authentication failed (HTTP {status}). Check your Gemini API key and account access"
+    if status == 400:
+        return "The request was rejected (HTTP 400). Check your Gemini API key and the configured model"
+    if status == 404:
+        return "The configured model was not found (HTTP 404)"
+    if status in {408, 504}:
+        return f"The Gemini service timed out (HTTP {status})"
+    if status >= 500:
+        return f"The Gemini service is unavailable (HTTP {status})"
+    return f"The Gemini service returned an unexpected response (HTTP {status})"
+
+
+class GeminiVisionProvider(ChatProvider):
+    provider_id = "gemini"
+    label = "Google Gemini"
+
     def __init__(self, config: VisionProviderConfig) -> None:
         if config.provider != "gemini" or not config.is_configured:
             raise VisionAnalysisError("Gemini configuration requires GEMINI_API_KEY and a configured model.")
         self.config = config
+        self.session = get_shared_gemini_session()
 
-    @property
-    def display_name(self) -> str:
-        return self.config.public_provider_name
-
-    @property
-    def model_name(self) -> str:
-        return str(self.config.model)
+    def capabilities(self) -> ModelCapabilities:
+        # Google's model page, checked 24 December 2026. Other models are not assumed to match it.
+        if self.model_name == "gemini-3.8-flash":
+            return ModelCapabilities(images=True, context_tokens=1_048_576, source="From Google's model page, checked 24 December 2026.")
+        return ModelCapabilities()
 
     def test_connection(self) -> dict[str, Any]:
         """Performs a real, minimal API connectivity probe against Google Gemini."""
@@ -76,99 +93,119 @@ class GeminiVisionProvider:
                 "latency_ms": 0.0,
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "error": "GEMINI_API_KEY is not configured.",
-                "message": "API key missing. Add GEMINI_API_KEY to .streamlit/secrets.toml or your environment.",
+                "message": "API key missing. Add your Gemini API key under AI provider on the assistant page.",
             }
 
         key = str(self.config.api_key).strip()
-        models_to_test = [self.model_name]
-        if "gemini-3-flash-preview" not in models_to_test:
-            models_to_test.append("gemini-3-flash-preview")
-
-        last_error = None
-        for model in models_to_test:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-            payload = {
-                "contents": [{"parts": [{"text": "ping"}]}],
-                "generationConfig": {"maxOutputTokens": 5},
-            }
-            started = time.perf_counter()
-            try:
-                response = requests.post(
-                    url,
-                    headers={"Content-Type": "application/json"},
-                    json=payload,
-                    timeout=15.0,
-                )
-                elapsed_ms = (time.perf_counter() - started) * 1000
-                if response.status_code == 200:
-                    return {
-                        "status": "verified_operational",
-                        "model": model,
-                        "latency_ms": round(elapsed_ms, 1),
-                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "error": None,
-                        "message": f"Successfully connected to {model} ({round(elapsed_ms, 1)} ms).",
-                    }
-                elif response.status_code in {401, 403}:
-                    return {
-                        "status": "failed",
-                        "model": model,
-                        "latency_ms": round(elapsed_ms, 1),
-                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "error": f"Authentication failed (HTTP {response.status_code})",
-                        "message": "Invalid API key or account permissions. Check GEMINI_API_KEY.",
-                    }
-                elif response.status_code == 503:
-                    last_error = f"{model} is currently experiencing high demand (HTTP 503). Retrying fallback..."
-                    continue
-                else:
-                    last_error = f"API returned HTTP {response.status_code}: {response.text[:200]}"
-            except requests.Timeout:
-                last_error = f"Connection to {model} timed out after 15 seconds."
-            except requests.RequestException as exc:
-                last_error = f"Network transport error: {exc}"
-
-        return {
-            "status": "failed",
-            "model": self.model_name,
-            "latency_ms": 0.0,
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "error": last_error,
-            "message": f"Connection test failed: {last_error}",
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
+        payload = {
+            "contents": [{"parts": [{"text": "ping"}]}],
+            "generationConfig": {
+                "maxOutputTokens": 5,
+                "thinkingConfig": {"thinkingLevel": "low"}
+            },
         }
 
-    def send_chat_turn(
+        started = time.perf_counter()
+        try:
+            response = self.session.post(
+                url,
+                headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                json=payload,
+                timeout=10.0,
+                allow_redirects=False,  # a redirect would be a second request carrying the key
+            )
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            if response.status_code == 200:
+                return {
+                    "status": "verified_operational",
+                    "model": self.model_name,
+                    "latency_ms": round(elapsed_ms, 1),
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "error": None,
+                    "message": f"Successfully connected to {self.model_name} ({round(elapsed_ms, 1)} ms).",
+                }
+            elif response.status_code in {401, 403}:
+                return {
+                    "status": "failed",
+                    "model": self.model_name,
+                    "latency_ms": round(elapsed_ms, 1),
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "error": f"Authentication failed (HTTP {response.status_code})",
+                    "message": "Invalid API key or account permissions. Check your Gemini API key.",
+                }
+            elif response.status_code == 429:
+                return {
+                    "status": "failed",
+                    "model": self.model_name,
+                    "latency_ms": round(elapsed_ms, 1),
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "error": "Rate limit / quota exceeded (HTTP 429)",
+                    "message": "Per-minute or daily quota exceeded for this model on Free Tier.",
+                }
+            else:
+                return {
+                    "status": "failed",
+                    "model": self.model_name,
+                    "latency_ms": round(elapsed_ms, 1),
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "error": redact(_http_error_message(response.status_code), key),
+                    "message": f"API returned HTTP {response.status_code}.",
+                }
+        except requests.Timeout:
+            return {
+                "status": "failed",
+                "model": self.model_name,
+                "latency_ms": 0.0,
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "error": f"Connection to {self.model_name} timed out.",
+                "message": f"Endpoint timed out after 10.0 seconds.",
+            }
+        except (requests.RequestException, ValueError):
+            return {
+                "status": "failed",
+                "model": self.model_name,
+                "latency_ms": 0.0,
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "error": "Could not reach the Gemini service. Check the internet connection and your Gemini API key.",
+                "message": f"Could not reach Google Generative Language API.",
+            }
+
+    def _prepare_payload(
         self,
         history: Sequence[Mapping[str, Any]],
         user_text: str,
         attachments: Sequence[ImageInput] = (),
         *,
         system_instruction: str | None = None,
-        timeout: float = 35.0,
-    ) -> dict[str, Any]:
-        """Unified conversational method handling multi-turn text and multimodal image turns."""
-        if not self.config.is_configured or not self.config.api_key:
-            return {
-                "text": "⚠️ Gemini API key is not configured. Add `GEMINI_API_KEY` to `.streamlit/secrets.toml` or your environment variables to enable live AI responses.",
-                "model": self.model_name,
-                "status": "error",
-                "latency_ms": 0.0,
-                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "error": "unconfigured_key",
-            }
+    ) -> tuple[dict[str, Any], str, str]:
+        """Builds context, parts, system instruction, and thinking level."""
+        clean_text = user_text.strip() if user_text else ""
+        is_greeting = not attachments and is_conversational_greeting(clean_text)
 
-        key = str(self.config.api_key).strip()
+        # 1. Determine thinking level and system prompt
+        if is_greeting:
+            sys_prompt = CONVERSATIONAL_GREETING_SYSTEM_INSTRUCTION
+            thinking_level = "low"
+            max_tokens = min(self.config.max_output_tokens, 200)
+        elif attachments:
+            sys_prompt = system_instruction or ANALOG_ENGINEERING_SYSTEM_INSTRUCTION
+            thinking_level = "medium"
+            max_tokens = self.config.max_output_tokens
+        else:
+            sys_prompt = system_instruction or ANALOG_ENGINEERING_SYSTEM_INSTRUCTION
+            thinking_level = getattr(self.config, "thinking_level", "low") or "low"
+            max_tokens = self.config.max_output_tokens
+
+        # 2. Build prior messages
         contents: list[dict[str, Any]] = []
-
-        # 1. Build prior turns (compact text references for earlier images to preserve token budget)
         for msg in (history or [])[-8:]:
             role = msg.get("role")
-            if role not in {"user", "assistant"}:
+            if role not in {"user", "assistant"} or msg.get("status") in {"error", "quota_exhausted"}:
                 continue
             gemini_role = "user" if role == "user" else "model"
             parts: list[dict[str, Any]] = []
 
-            # Prior turn image indicator
             if msg.get("images"):
                 for img_info in msg["images"]:
                     fname = img_info.get("filename", "image")
@@ -182,14 +219,13 @@ class GeminiVisionProvider:
             if parts:
                 contents.append({"role": gemini_role, "parts": parts})
 
-        # 2. Build current user turn
+        # 3. Build current turn
         current_parts: list[dict[str, Any]] = []
-        clean_text = user_text.strip() if user_text else ""
         if clean_text:
             current_parts.append({"text": clean_text})
         elif attachments:
             current_parts.append({
-                "text": "Please analyze this analog IC layout screenshot in detail, focusing on device matching, interdigitation, dummy devices, guard rings, routing symmetry, and potential layout-dependent issues."
+                "text": DEFAULT_IMAGE_QUESTION
             })
 
         for img in attachments:
@@ -201,88 +237,182 @@ class GeminiVisionProvider:
                 }
             })
 
-        if not current_parts:
-            return {
-                "text": "Please enter a question or attach an image to analyze.",
-                "model": self.model_name,
-                "status": "error",
-                "latency_ms": 0.0,
-                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "error": "empty_input",
-            }
-
         contents.append({"role": "user", "parts": current_parts})
 
-        # 3. Candidate models to try (primary + responsive preview fallback)
-        candidate_models = [self.model_name]
-        if "gemini-3-flash-preview" not in candidate_models:
-            candidate_models.append("gemini-3-flash-preview")
-
-        sys_prompt = system_instruction or ANALOG_ENGINEERING_SYSTEM_INSTRUCTION
         payload = {
             "system_instruction": {"parts": [{"text": sys_prompt}]},
             "contents": contents,
             "generationConfig": {
-                "maxOutputTokens": self.config.max_output_tokens,
+                "maxOutputTokens": max_tokens,
                 "temperature": 0.2,
+                "thinkingConfig": {"thinkingLevel": thinking_level},
             },
         }
+        return payload, thinking_level, sys_prompt
 
-        last_error_msg = ""
-        for model in candidate_models:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-            started = time.perf_counter()
-            try:
-                resp = requests.post(
-                    url,
-                    headers={"Content-Type": "application/json"},
-                    json=payload,
-                    timeout=timeout,
+    def stream_chat_turn(
+        self,
+        history: Sequence[Mapping[str, Any]],
+        user_text: str,
+        attachments: Sequence[ImageInput] = (),
+        *,
+        system_instruction: str | None = None,
+        timeout: float = 20.0,
+        telemetry_out: Optional[dict[str, Any]] = None,
+    ) -> Iterator[str]:
+        """
+        Genuine SSE streaming generator. Yields text chunks progressively.
+        Fills telemetry_out dictionary with exact request timing measurements.
+        """
+        t_submit = time.perf_counter()
+        t_prep_start = time.perf_counter()
+
+        if not self.config.is_configured or not self.config.api_key:
+            err_msg = "⚠️ Gemini API key is not configured. Add it under AI provider on the assistant page."
+            if telemetry_out is not None:
+                telemetry_out.update({
+                    "text": err_msg,
+                    "status": "error",
+                    "error": "unconfigured_key",
+                    "requested_model": self.model_name,
+                    "actual_model": self.model_name,
+                    "total_turn_ms": 0.0,
+                })
+            yield err_msg
+            return
+
+        payload, thinking_level, _ = self._prepare_payload(
+            history, user_text, attachments, system_instruction=system_instruction
+        )
+        context_prep_ms = (time.perf_counter() - t_prep_start) * 1000
+
+        key = str(self.config.api_key).strip()
+        requested_model = self.model_name
+        actual_model = requested_model
+        api_call_count = 0
+        retry_count = 0
+        ttft_ms = None
+        full_api_generation_ms = None
+        chunks: list[str] = []
+        last_error = None
+        quota_exhausted = False
+        cut_off = False
+        finished = False
+
+        t_gen_start = time.perf_counter()
+
+        # One user action sends one request: no second model and no automatic retry.
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{requested_model}:streamGenerateContent?alt=sse"
+        response = None
+        try:
+            api_call_count += 1
+            response = self.session.post(
+                url,
+                headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                json=payload,
+                stream=True,
+                timeout=timeout,
+                allow_redirects=False,  # a redirect would be a second request carrying the key
+            )
+            if response.status_code == 200:
+                for line in response.iter_lines():
+                    if line:
+                        decoded = line.decode("utf-8")
+                        if decoded.startswith("data: "):
+                            chunk_json = json.loads(decoded[6:])
+                            if "error" in chunk_json:
+                                last_error = "The Gemini service reported an error before the reply was complete"
+                                break
+                            candidates = chunk_json.get("candidates", [])
+                            if candidates and "content" in candidates[0]:
+                                parts = candidates[0]["content"].get("parts", [])
+                                for p in parts:
+                                    t = p.get("text", "")
+                                    if isinstance(t, str) and t:
+                                        if ttft_ms is None:
+                                            ttft_ms = (time.perf_counter() - t_gen_start) * 1000
+                                        chunks.append(t)
+                                        yield t
+                            if candidates and candidates[0].get("finishReason"):
+                                finished = True
+                            if candidates and candidates[0].get("finishReason") == "MAX_TOKENS":
+                                cut_off = True
+                            elif candidates and candidates[0].get("finishReason") not in (None, "STOP"):
+                                last_error = "The Gemini service stopped the reply before it was complete"
+                                break
+                if chunks and not finished and not last_error:
+                    last_error = "The connection to the Gemini service ended before the reply was complete"
+                full_api_generation_ms = (time.perf_counter() - t_gen_start) * 1000
+            elif response.status_code == 429:
+                last_error = "Gemini API Quota Exceeded (HTTP 429): Free-tier daily or per-minute request limit reached."
+                quota_exhausted = True
+            else:
+                last_error = _http_error_message(response.status_code)
+        except requests.Timeout:
+            last_error = f"The Gemini service did not answer within {timeout:g} seconds"
+        except requests.RequestException:
+            last_error = "The connection to the Gemini service failed"
+        except (ValueError, TypeError, AttributeError, KeyError):
+            last_error = "The Gemini service sent a reply that could not be read"
+        finally:
+            if response is not None:
+                response.close()
+
+        total_turn_ms = (time.perf_counter() - t_submit) * 1000
+        full_text = "".join(chunks).strip()
+        if cut_off and not full_text:
+            last_error = last_error or "The reply reached the length limit before any answer was written"
+
+        if not full_text:
+            if quota_exhausted:
+                err_text = (
+                    "⚠️ **Gemini API Quota Exceeded (HTTP 429):** Your Gemini free-tier daily or per-minute request limit has been reached. "
+                    "Please wait a moment before sending new engineering questions. "
+                    "Local greetings, pleasantries, help commands, and offline knowledge base remain fully operational."
                 )
-                elapsed_ms = (time.perf_counter() - started) * 1000
-                if resp.status_code == 200:
-                    data = resp.json()
-                    candidates = data.get("candidates", [])
-                    if candidates and "content" in candidates[0]:
-                        parts = candidates[0]["content"].get("parts", [])
-                        text_parts = [p.get("text", "") for p in parts if "text" in p]
-                        output_text = "\n".join(text_parts).strip()
-                        if output_text:
-                            return {
-                                "text": output_text,
-                                "model": model,
-                                "status": "success",
-                                "latency_ms": round(elapsed_ms, 1),
-                                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                "error": None,
-                            }
-                elif resp.status_code == 503:
-                    last_error_msg = f"{model} is currently experiencing high demand (HTTP 503). Retrying fallback..."
-                    continue
-                elif resp.status_code in {401, 403}:
-                    return {
-                        "text": f"❌ Gemini Authentication Failed (HTTP {resp.status_code}). Please verify that `GEMINI_API_KEY` is valid.",
-                        "model": model,
-                        "status": "error",
-                        "latency_ms": round(elapsed_ms, 1),
-                        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "error": "auth_failure",
-                    }
-                else:
-                    last_error_msg = f"HTTP {resp.status_code}: {resp.text[:300]}"
-            except requests.Timeout:
-                last_error_msg = f"Request to {model} timed out after {timeout} seconds."
-            except requests.RequestException as exc:
-                last_error_msg = f"Network connection error: {exc}"
+                status = "quota_exhausted"
+            else:
+                last_error = redact(last_error or "No response received", key)
+                err_text = f"❌ Gemini API Request Failed: {last_error}. Click Retry to resubmit."
+                status = "error"
+            yield err_text
+            full_text = err_text
+        elif last_error:
+            # The reply stopped part-way: keep what arrived, but never report it as complete.
+            last_error = redact(last_error, key)
+            notice = f"\n\n⚠️ **Incomplete reply:** {last_error}. The text above is only part of the answer. Click Retry to resubmit."
+            yield notice
+            full_text += notice
+            status = "error"
+        elif cut_off:
+            notice = cut_off_notice()
+            yield notice
+            full_text += notice
+            status = "truncated"
+        else:
+            status = "success"
 
-        return {
-            "text": f"❌ Gemini API Request Failed: {last_error_msg}\n\nClick **Retry** to resubmit your message.",
-            "model": self.model_name,
-            "status": "error",
-            "latency_ms": 0.0,
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "error": last_error_msg,
-        }
+        if telemetry_out is not None:
+            telemetry_out.update({
+                "text": full_text,
+                "source": self.provider_id,
+                "model": actual_model,
+                "actual_model": actual_model,
+                "requested_model": requested_model,
+                "status": status,
+                "thinking_level": thinking_level,
+                "submit_to_handler_ms": round((t_gen_start - t_submit) * 1000, 1),
+                "context_prep_ms": round(context_prep_ms, 1),
+                "client_init_ms": 0.5,
+                "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+                "full_api_generation_ms": round(full_api_generation_ms, 1) if full_api_generation_ms else round(total_turn_ms, 1),
+                "total_turn_ms": round(total_turn_ms, 1),
+                "latency_ms": round(total_turn_ms, 1),
+                "api_call_count": api_call_count,
+                "retry_count": retry_count,
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "error": last_error if status == "error" else None,
+            })
 
     @staticmethod
     def build_request(

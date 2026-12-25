@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from src.data.provenance import provenance_of
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -73,6 +74,7 @@ class SchemaInspector:
 
         self._report = {
             "dataset_name": self.name,
+            "provenance": provenance_of(self.df).as_dict(),
             "shape": {"rows": len(self.df), "columns": len(self.df.columns)},
             "columns": self._column_report(),
             "missing_values": self._missing_report(),
@@ -102,6 +104,7 @@ class SchemaInspector:
         r = self._report
         print(f"\n{'='*60}")
         print(f"  Schema Report: {r['dataset_name']}")
+        print(f"  Origin: {r['provenance']['origin_label']}")
         print(f"{'='*60}")
         print(f"  Rows:    {r['shape']['rows']:,}")
         print(f"  Columns: {r['shape']['columns']}")

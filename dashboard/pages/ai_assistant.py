@@ -1,6 +1,6 @@
 """
 AI Engineering Assistant Page — SiliconPilot AI
-Unified Conversational Assistant with Google Gemini Multimodal Engine,
+Unified Conversational Assistant that uses the AI provider the user selects,
 persistent chat history, in-composer image attachments, and read-only EDA artifact inspection.
 """
 from __future__ import annotations
@@ -21,6 +21,9 @@ import streamlit as st
 
 from dashboard.chat import SiliconPilotChatbot
 from dashboard.components.header import render_header
+from dashboard.components.provider_panel import current_selection, render_provider_panel
+from src.assistant.providers.base import DEFAULT_IMAGE_QUESTION
+from src.assistant.providers.provider_factory import CHAT_PROVIDERS
 from src.assistant.vision import (
     DEFAULT_MAX_IMAGES,
     ImageInput,
@@ -30,6 +33,7 @@ from src.assistant.vision import (
     VisionProviderConfig,
     VisualAnalysis,
     clear_image_selection,
+    load_provider_secrets,
     remove_image_from_selection,
     resolve_configured_provider_configs,
     resolve_provider_config,
@@ -190,6 +194,8 @@ def analysis_report_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+PROVIDER_CHANGED = "The provider was changed here. Messages above this line are not sent to the new provider."
+
 PROVIDER_LABELS = {
     "gemini": "Google Gemini",
     "openai": "OpenAI",
@@ -341,6 +347,9 @@ def run_vision_analysis_for_providers(
 # ---------------------------------------------------------------------------
 
 def _initialise_state() -> None:
+    if "conversation_id" not in st.session_state:
+        import uuid
+        st.session_state.conversation_id = uuid.uuid4().hex[:12]
     if "chat_history" not in st.session_state:
         st.session_state.chat_history = [
             {
@@ -358,14 +367,93 @@ def _initialise_state() -> None:
         ]
     if "staged_attachments" not in st.session_state:
         st.session_state.staged_attachments = []
-    if "assistant_consent" not in st.session_state:
-        st.session_state.assistant_consent = True
+    if "attachment_errors" not in st.session_state:
+        st.session_state.attachment_errors = []
     if "uploader_key_nonce" not in st.session_state:
         st.session_state.uploader_key_nonce = 0
     if "last_failed_turn" not in st.session_state:
         st.session_state.last_failed_turn = None
     if "prefilled_prompt" not in st.session_state:
         st.session_state.prefilled_prompt = ""
+    if "last_turn_telemetry" not in st.session_state:
+        st.session_state.last_turn_telemetry = None
+    if "chat_context_start" not in st.session_state:
+        st.session_state.chat_context_start = 0
+
+
+def _context(end: int) -> list[dict[str, Any]]:
+    """Messages before position end that belong to the selected provider. A change of provider starts afresh."""
+    return st.session_state.chat_history[min(st.session_state.chat_context_start, end):end]
+
+
+# ---------------------------------------------------------------------------
+# Image Attachments and Consent
+# ---------------------------------------------------------------------------
+
+def _stage_uploads(uploader_key: str) -> None:
+    """Runs once per upload: move the files to the staged list, then start a new, empty uploader."""
+    staged = st.session_state.staged_attachments
+    errors: list[str] = []
+    for upload in st.session_state.get(uploader_key) or []:
+        try:
+            image = validate_uploaded_image(upload)
+        except ImageValidationError as err:
+            errors.append(f"{upload.name}: {err}")
+            continue
+        if any(item["image_id"] == image.image_id for item in staged):
+            continue
+        if len(staged) >= DEFAULT_MAX_IMAGES:
+            errors.append(f"{image.filename}: not attached. Maximum of {DEFAULT_MAX_IMAGES} images per message.")
+            continue
+        staged.append({
+            "image_id": image.image_id,
+            "filename": image.filename,
+            "mime_type": image.mime_type,
+            "data": image.data,
+            "width": image.width,
+            "height": image.height,
+        })
+    st.session_state.attachment_errors = errors
+    st.session_state.uploader_key_nonce += 1
+
+
+def _image_consent(
+    chatbot: SiliconPilotChatbot, images: Sequence[Mapping[str, Any]], question: str, nonce: int
+) -> bool:
+    """Ask for consent for exactly these images and this provider. Always starts unticked."""
+    if not chatbot.is_ai_active:
+        st.caption("🔒 No AI provider is active, so these images cannot be inspected or sent.")
+        return False
+    provider = chatbot.provider
+    info = CHAT_PROVIDERS[provider.provider_id]
+    model = provider.model_name
+    abilities = provider.capabilities()
+    can_read_images = abilities.images
+    if abilities.problem:
+        st.warning(f"🔒 {abilities.problem} Nothing will be sent.")
+        return False
+    if can_read_images is False:
+        st.warning(f"🔒 {info.label} ({model}) cannot read images, so nothing will be sent. Remove the images, or choose a model that supports them.")
+        return False
+    key = image_request_consent_key(
+        provider.provider_id, model, question, [str(item.get("image_id")) for item in images], {}, {}, False, nonce,
+    )
+    return st.checkbox(
+        f"🔒 I agree to send {len(images)} image(s), my question and recent chat messages to {info.label} ({model})"
+        + (" on this computer" if info.is_local else "")
+        + ("" if can_read_images else ". Image support is not confirmed for this model"),
+        value=False,
+        key=key,
+        help="Applies to this one request only. " + (
+            "The images stay on this computer." if info.is_local
+            else "Images leave this computer when you send. Check the provider's data policy before sending proprietary layouts."
+        ),
+    )
+
+
+def _images_blocked(chatbot: SiliconPilotChatbot, images: Sequence[Any], consented: bool) -> bool:
+    """True when images must not be sent now: no consent, or no active provider to send them to."""
+    return bool(images) and not (chatbot.is_ai_active and consented)
 
 
 # ---------------------------------------------------------------------------
@@ -374,7 +462,9 @@ def _initialise_state() -> None:
 
 def render() -> None:
     _initialise_state()
-    chatbot = SiliconPilotChatbot()
+    secrets = load_provider_secrets()
+    chatbot = SiliconPilotChatbot(secrets=secrets, selection=current_selection(secrets))
+    active = CHAT_PROVIDERS[chatbot.provider.provider_id] if chatbot.is_ai_active else None
 
     # 1. Header & Live Status Bar
     col_head, col_status = st.columns([7, 3])
@@ -384,26 +474,35 @@ def render() -> None:
             "Conversational Analog IC Design Automation & Multimodal Layout Verification",
         )
     with col_status:
-        if chatbot.is_gemini_active:
-            st.success(f"🟢 **Gemini Active** (`{chatbot.gemini_provider.model_name}`)")
+        if active:
+            where = "Runs on this computer" if active.is_local else "Questions leave this computer"
+            st.success(f"**{active.label} selected** (`{chatbot.provider.model_name}`). {where}.")
+        elif chatbot.provider_problem:
+            st.warning(f"⚠️ {chatbot.provider_problem} Questions are not sent to any AI provider.")
         else:
-            st.info("🟠 **Offline Knowledge Base Mode**")
+            st.info("**No AI provider selected.** Answers come from the built-in notes.")
+
+    render_provider_panel(secrets)
 
     # 2. Control Bar (Consent, Quick Clear, Active Diagnostics Link)
     col_c1, col_c2, col_c3 = st.columns([5, 3, 2])
     with col_c1:
-        st.session_state.assistant_consent = st.checkbox(
-            "🔒 Consent to transmit layout screenshots to Google Gemini API",
-            value=st.session_state.assistant_consent,
-            help="Required to send images to Google's multimodal API for optical analysis.",
-        )
+        st.caption("🔒 Images are sent only after you agree, separately for each request.")
     with col_c2:
-        st.caption("Visual findings are engineering hypotheses; not signoff DRC/LVS.")
+        st.caption(f"Session: `{st.session_state.get('conversation_id', 'init')}` · Visual hypotheses only")
     with col_c3:
-        if st.button("🗑️ New Chat", key="btn_clear_chat", help="Start a clean conversation session"):
+        if st.button("🗑️ New Chat", key="btn_clear_chat", help="Start a clean conversation session with new session ID"):
+            import uuid
+            st.session_state.conversation_id = uuid.uuid4().hex[:12]
             st.session_state.chat_history = []
             st.session_state.staged_attachments = []
+            st.session_state.attachment_errors = []
             st.session_state.last_failed_turn = None
+            st.session_state.uploader_key_nonce = st.session_state.get("uploader_key_nonce", 0) + 1
+            st.session_state.assistant_artifact_report = None
+            st.session_state.assistant_artifact_report_key = None
+            st.session_state.last_turn_telemetry = None
+            st.session_state.chat_context_start = 0
             _initialise_state()
             st.rerun()
 
@@ -449,11 +548,13 @@ def render() -> None:
                     if st.button("💬 Discuss this report with Assistant", key="btn_discuss_report"):
                         summary_snippet = f"I inspected EDA artifact '{rep.get('source_filename')}'. It has {rep.get('error_count', 0)} errors and {rep.get('warning_count', 0)} warnings. Rule violations: {rep.get('rule_names', [])}. Can you explain these errors and suggest fixes?"
                         st.session_state.chat_history.append({"role": "user", "content": summary_snippet, "images": []})
-                        res = chatbot.respond(summary_snippet, history=st.session_state.chat_history[:-1])
+                        res = chatbot.respond(summary_snippet, history=_context(len(st.session_state.chat_history) - 1))
                         st.session_state.chat_history.append({
                             "role": "assistant", "content": res.text if hasattr(res, "text") else str(res),
                             "images": [], "model": getattr(res, "model", "SiliconPilot AI"),
                             "status": getattr(res, "status", "success"),
+                            "source": getattr(res, "source", "local"),
+                            "notice": (chatbot.last_turn_telemetry or {}).get("notice"),
                             "timestamp": datetime.now().strftime("%H:%M"),
                         })
                         st.rerun()
@@ -462,6 +563,8 @@ def render() -> None:
 
     # 4. Conversation History Transcript
     for idx, msg in enumerate(st.session_state.chat_history):
+        if idx and idx == st.session_state.chat_context_start:
+            st.caption(PROVIDER_CHANGED)
         with st.chat_message(msg["role"]):
             # If user message had images, render them
             if msg.get("images"):
@@ -471,16 +574,20 @@ def render() -> None:
                         if "data" in img_rec:
                             st.image(img_rec["data"], caption=f"{img_rec.get('filename')} ({img_rec.get('width')}x{img_rec.get('height')})", use_container_width=True)
             # Message content
-            if msg.get("status") == "error":
+            if msg.get("status") in {"error", "quota_exhausted"}:
                 st.error(msg["content"])
-                if st.button("🔄 Retry", key=f"retry_msg_{idx}"):
-                    last_user_turn = None
-                    for prev_turn in reversed(st.session_state.chat_history[:idx]):
-                        if prev_turn["role"] == "user":
-                            last_user_turn = prev_turn
-                            break
-                    if last_user_turn:
-                        with st.spinner("Retrying request with Gemini..."):
+                user_idx = next((i for i in range(idx - 1, -1, -1) if st.session_state.chat_history[i]["role"] == "user"), None)
+                last_user_turn = st.session_state.chat_history[user_idx] if user_idx is not None else None
+                if idx < st.session_state.chat_context_start:
+                    st.caption("The provider was changed after this question, so it cannot be retried here. To ask the new provider, type it again.")
+                    continue
+                retry_images = last_user_turn.get("images", []) if last_user_turn else []
+                attempt = msg.get("attempt", 0)
+                retry_consent = bool(retry_images) and _image_consent(chatbot, retry_images, f"retry {idx}: {last_user_turn['content']}", attempt)
+                blocked = _images_blocked(chatbot, retry_images, retry_consent)
+                if st.button("🔄 Retry", key=f"retry_msg_{idx}", disabled=blocked):
+                    if last_user_turn and not blocked:
+                        with st.spinner(f"Retrying with {active.label}..." if active else "Retrying..."):
                             att_objs = [
                                 ImageInput(
                                     image_id=im.get("image_id", "id"),
@@ -490,11 +597,11 @@ def render() -> None:
                                     width=im.get("width", 100),
                                     height=im.get("height", 100),
                                 )
-                                for im in last_user_turn.get("images", [])
+                                for im in retry_images
                             ]
                             new_res = chatbot.respond(
                                 last_user_turn["content"],
-                                history=st.session_state.chat_history[:idx - 1],
+                                history=_context(user_idx),
                                 attachments=att_objs,
                             )
                             st.session_state.chat_history[idx] = {
@@ -502,18 +609,44 @@ def render() -> None:
                                 "content": new_res.text if hasattr(new_res, "text") else str(new_res),
                                 "images": [],
                                 "model": getattr(new_res, "model", "SiliconPilot AI"),
+                                "source": getattr(new_res, "source", "local"),
+                                "notice": (chatbot.last_turn_telemetry or {}).get("notice"),
                                 "latency_ms": getattr(new_res, "latency_ms", 0.0),
                                 "timestamp": datetime.now().strftime("%H:%M"),
                                 "status": getattr(new_res, "status", "success"),
                                 "error": getattr(new_res, "error", None),
+                                "attempt": attempt + 1,
                             }
+                            if getattr(new_res, "status", "success") in {"error", "quota_exhausted"}:
+                                st.session_state.last_failed_turn = last_user_turn["content"]
+                            else:
+                                st.session_state.last_failed_turn = None
                             st.rerun()
             else:
                 st.markdown(msg["content"])
-                if msg["role"] == "assistant" and msg.get("model"):
-                    st.caption(f"🤖 `{msg.get('model')}` · {msg.get('timestamp', '')}")
+                if msg["role"] == "assistant":
+                    model_name = msg.get("model", "")
+                    if msg.get("source") == "local" or "Local" in model_name:
+                        st.caption(f"💬 `SiliconPilot Assistant (Local)` · {msg.get('timestamp', '')}")
+                    elif model_name:
+                        ttft = msg.get("ttft_ms")
+                        ttft_str = f" · TTFT: {ttft/1000:.2f}s" if isinstance(ttft, (int, float)) else ""
+                        dur = msg.get("latency_ms")
+                        dur_str = f" · Total: {dur/1000:.2f}s" if isinstance(dur, (int, float)) and dur > 0 else ""
+                        th = msg.get("thinking_level")
+                        th_str = f" · Thinking: {th}" if th else ""
+                        source = CHAT_PROVIDERS.get(msg.get("source", ""))
+                        source_str = f"{source.label} " if source else ""
+                        note_str = " · AI answer, not verified. Check formulas and values before using them." if source else ""
+                        st.caption(f"🤖 {source_str}`{model_name}`{ttft_str}{dur_str}{th_str} · {msg.get('timestamp', '')}{note_str}")
+                    if msg.get("notice"):
+                        st.caption(msg["notice"])
+
+    if st.session_state.chat_history and st.session_state.chat_context_start == len(st.session_state.chat_history):
+        st.caption(PROVIDER_CHANGED)
 
     # 5. Staged Attachments Preview Strip
+    staged_consent = False
     if st.session_state.staged_attachments:
         st.markdown("##### 📎 Staged Layout Attachments (Ready to send):")
         att_cols = st.columns(len(st.session_state.staged_attachments) + 2)
@@ -523,15 +656,21 @@ def render() -> None:
                 if st.button("✖ Remove", key=f"btn_rem_att_{att_idx}"):
                     st.session_state.staged_attachments.pop(att_idx)
                     st.rerun()
+        staged_consent = _image_consent(
+            chatbot, st.session_state.staged_attachments, "", st.session_state.uploader_key_nonce,
+        )
         with att_cols[-2]:
             if st.button("🗑️ Clear All", key="btn_clear_staged", help="Discard all staged attachments"):
                 st.session_state.staged_attachments.clear()
+                st.session_state.attachment_errors = []
                 st.session_state.uploader_key_nonce += 1
                 st.rerun()
         with att_cols[-1]:
-            if st.button("🚀 Send Images", key="btn_send_staged", type="primary", help="Send staged images with default analog review prompt"):
-                default_prompt = "Please analyze this analog IC layout screenshot in detail, focusing on device matching, interdigitation, dummy devices, guard rings, routing symmetry, and potential layout-dependent issues."
-                _submit_chat_turn(default_prompt, chatbot)
+            if st.button("🚀 Send Images", key="btn_send_staged", type="primary", disabled=_images_blocked(chatbot, st.session_state.staged_attachments, staged_consent), help="Send staged images with default analog review prompt"):
+                _submit_chat_turn(DEFAULT_IMAGE_QUESTION, chatbot, staged_consent)
+
+    for attachment_error in st.session_state.attachment_errors:
+        st.error(attachment_error)
 
     # 6. Persistent Composer with Adjacent ➕ Attachment Button
     col_attach, col_input = st.columns([1.2, 9.8])
@@ -539,50 +678,39 @@ def render() -> None:
         with st.popover("➕ Attach", help="Attach layout screenshots (PNG, JPG, JPEG, WEBP)"):
             st.markdown("**Attach Layout Screenshots**")
             st.caption("PNG, JPG, JPEG, WEBP up to 10 MB. Max 4 images per turn.")
-            uploads = st.file_uploader(
+            uploader_key = f"composer_uploader_{st.session_state.uploader_key_nonce}"
+            st.file_uploader(
                 "Upload images",
                 type=["png", "jpg", "jpeg", "webp"],
                 accept_multiple_files=True,
-                key=f"composer_uploader_{st.session_state.uploader_nonce if hasattr(st.session_state, 'uploader_nonce') else 0}",
+                key=uploader_key,
                 label_visibility="collapsed",
+                on_change=_stage_uploads,
+                args=(uploader_key,),
             )
-            if uploads:
-                for up in uploads:
-                    try:
-                        valid_img = validate_uploaded_image(up)
-                        # Check duplicate
-                        if not any(a["filename"] == valid_img.filename and len(a["data"]) == len(valid_img.data) for a in st.session_state.staged_attachments):
-                            if len(st.session_state.staged_attachments) >= 4:
-                                st.warning("Maximum of 4 images per message.")
-                                break
-                            st.session_state.staged_attachments.append({
-                                "image_id": valid_img.image_id,
-                                "filename": valid_img.filename,
-                                "mime_type": valid_img.mime_type,
-                                "data": valid_img.data,
-                                "width": valid_img.width,
-                                "height": valid_img.height,
-                            })
-                    except ImageValidationError as err:
-                        st.error(f"{up.name}: {err}")
-                if uploads:
-                    st.rerun()
 
     with col_input:
-        user_text = st.chat_input("Ask an analog IC question or describe your attached layout...")
+        # With images attached, sending waits for consent so that no typed question is lost.
+        blocked = _images_blocked(chatbot, st.session_state.staged_attachments, staged_consent)
+        user_text = st.chat_input(
+            ("See the note about the images above, or remove them, to continue" if chatbot.is_ai_active
+             else "Remove the images to continue. No AI provider is active.") if blocked
+            else "Ask an analog IC question or describe your attached layout...",
+            key="assistant_chat_input",
+            disabled=blocked,
+        )
         if user_text:
-            _submit_chat_turn(user_text, chatbot)
+            _submit_chat_turn(user_text, chatbot, staged_consent)
 
 
-def _submit_chat_turn(prompt: str, chatbot: SiliconPilotChatbot) -> None:
+def _submit_chat_turn(prompt: str, chatbot: SiliconPilotChatbot, image_consent: bool) -> None:
     staged = list(st.session_state.staged_attachments)
-    st.session_state.staged_attachments.clear()
-
-    # Check consent if images are present
-    if staged and not st.session_state.assistant_consent:
-        st.warning("⚠️ Image analysis requires consent. Please check the consent box at the top before sending layout images.")
-        st.session_state.staged_attachments = staged
+    if _images_blocked(chatbot, staged, image_consent):
+        st.warning("⚠️ Nothing was sent. Agree to send these images, or remove them, then try again.")
         return
+    st.session_state.staged_attachments.clear()
+    st.session_state.attachment_errors = []
+    st.session_state.uploader_key_nonce += 1
 
     # Add user message to history
     st.session_state.chat_history.append({
@@ -605,23 +733,56 @@ def _submit_chat_turn(prompt: str, chatbot: SiliconPilotChatbot) -> None:
         for item in staged
     ]
 
-    # Generate assistant turn
-    with st.spinner("SiliconPilot AI is reasoning..."):
-        res = chatbot.respond(
-            prompt,
-            history=st.session_state.chat_history[:-1],
-            attachments=att_inputs,
-        )
+    # Render user turn immediately in UI
+    with st.chat_message("user"):
+        if staged:
+            cols = st.columns(min(len(staged), 4))
+            for c_idx, im_rec in enumerate(staged):
+                with cols[c_idx]:
+                    st.image(im_rec["data"], caption=im_rec["filename"], width=120)
+        st.markdown(prompt)
 
-    # Store assistant message
+    # Stands in the history until the reply is complete, so an interrupted reply is never lost without a trace
+    context = _context(len(st.session_state.chat_history) - 1)
     st.session_state.chat_history.append({
         "role": "assistant",
-        "content": res.text if hasattr(res, "text") else str(res),
+        "content": "⚠️ The reply was interrupted before it was complete. The request may already have been sent. Click Retry to ask again.",
         "images": [],
-        "model": getattr(res, "model", "SiliconPilot AI"),
-        "latency_ms": getattr(res, "latency_ms", 0.0),
         "timestamp": datetime.now().strftime("%H:%M"),
-        "status": getattr(res, "status", "success"),
-        "error": getattr(res, "error", None),
+        "status": "error",
+        "error": "interrupted",
     })
+
+    # Stream assistant response progressively
+    with st.chat_message("assistant"):
+        stream = chatbot.respond_stream(
+            prompt,
+            history=context,
+            attachments=att_inputs,
+        )
+        with st.spinner("Working on the reply..."):
+            full_text = st.write_stream(stream)
+        telemetry = chatbot.last_turn_telemetry or {}
+
+    # Store assistant message in persistent session state
+    actual_source = telemetry.get("source", "local")
+    st.session_state.chat_history[-1] = {
+        "role": "assistant",
+        "content": full_text,
+        "images": [],
+        "model": telemetry.get("actual_model", "SiliconPilot Assistant (Local)"),
+        "source": actual_source,
+        "latency_ms": telemetry.get("total_turn_ms", telemetry.get("latency_ms", 0.0)),
+        "ttft_ms": telemetry.get("ttft_ms"),
+        "thinking_level": telemetry.get("thinking_level"),
+        "timestamp": datetime.now().strftime("%H:%M"),
+        "status": telemetry.get("status", "success"),
+        "error": telemetry.get("error"),
+        "notice": telemetry.get("notice"),
+    }
+    st.session_state.last_turn_telemetry = telemetry
+    if telemetry.get("status") in {"error", "quota_exhausted"}:
+        st.session_state.last_failed_turn = prompt
+    else:
+        st.session_state.last_failed_turn = None
     st.rerun()

@@ -3,7 +3,7 @@
     "latest_artifact": "iclr_layout_geometry_predictor_20261112_200704.joblib",
     "version_tag": "iclr_layout_geometry_predictor_20261112_200704",
     "saved_at": "20261112_200704",
-    "dataset_name": "ICLR-ADAPT / OSIRIS Layout",
+    "dataset_name": "ICLR-ADAPT (published benchmark data)",
     "metrics": {
       "per_target": {
         "Aeval": {
@@ -85,13 +85,36 @@
       "Leq_power",
       "Ncut_intermetal"
     ],
-    "description": "Physical layout geometry predictor using RF"
+    "description": "Physical layout geometry predictor using RF",
+    "data_provenance": {
+      "dataset_id": "iclr_adapt",
+      "name": "ICLR-ADAPT",
+      "origin": "benchmark",
+      "source": "https://github.com/xin-xi-xiao/ICLR-ADAPT",
+      "limitations": [
+        "The layouts were made by the ALIGN tool, not taken from silicon.",
+        "The 14nm and 65nm processes are mock PDKs.",
+        "G, C, L and DRC_total record ALIGN's own checks. They are not foundry DRC/LVS or electrical results.",
+        "Failed and incomplete runs are left out, so the data cannot show how often layout generation fails."
+      ],
+      "sha256": "fd747733c73ad23062d4f94bfb7ee47ecd758998253ac23de6bbc09067c05fd5",
+      "downloaded_at": null,
+      "rows_used": "all rows",
+      "origin_label": "Published benchmark data",
+      "origin_note": "This file is identical to the one its publisher released."
+    },
+    "evaluation_basis": "Tested on held-out rows of the published dataset, split by this project. Nobody has independently validated the result.",
+    "label_correction": {
+      "corrected_on": "2026-12-25",
+      "previous_dataset_name": "ICLR-ADAPT / OSIRIS Layout",
+      "reason": "On 2026-12-25 the saved scores were reproduced to within rounding error with this dataset and the saved model file. Scores were not changed."
+    }
   },
   "osiris_electrical_performance_predictor": {
     "latest_artifact": "osiris_electrical_performance_predictor_20261112_200705.joblib",
     "version_tag": "osiris_electrical_performance_predictor_20261112_200705",
     "saved_at": "20261112_200705",
-    "dataset_name": "OSIRIS Analog Layouts",
+    "dataset_name": "OSIRIS-style generated sample (generated data)",
     "metrics": {
       "per_target": {
         "dc_gain": {
@@ -159,13 +182,36 @@
       "slew_rate",
       "cmrr"
     ],
-    "description": "Parasitic-aware electrical QoS predictor using ET"
+    "description": "Estimates electrical columns from sizing and placement using ET; does not run a simulation",
+    "data_provenance": {
+      "dataset_id": "osiris_style_sample",
+      "name": "OSIRIS-style generated sample",
+      "origin": "synthetic",
+      "source": "data/sample/generate_sample.py in this project",
+      "limitations": [
+        "The rows are not part of the published OSIRIS dataset. Only some column names are similar.",
+        "Gain, GBW, phase margin, slew rate, CMRR, power and area come from simple equations with random noise.",
+        "The `drc_clean` and `lvs_verified` values are labels drawn at random, with fewer clean ones at large placement offsets. No DRC or LVS was run."
+      ],
+      "sha256": "fc7a5c0b43b0caf2ef9b1cbfbacc431b3b94cfd5295d8d3e146c387a2cee79d3",
+      "downloaded_at": null,
+      "rows_used": "424 of 500 rows: only rows with the generated clean label",
+      "origin_label": "Generated data",
+      "origin_note": "These rows come from equations and random numbers. They are not measurements, simulations or benchmark data."
+    },
+    "evaluation_basis": "Tested on held-out generated rows. The score shows only how well the model fits data that this project generated. Not benchmark performance.",
+    "label_correction": {
+      "corrected_on": "2026-12-25",
+      "previous_dataset_name": "OSIRIS Analog Layouts",
+      "reason": "On 2026-12-25 the saved scores were reproduced to within rounding error with this dataset and the saved model file. Scores were not changed.",
+      "previous_description": "Parasitic-aware electrical QoS predictor using ET"
+    }
   },
   "layout_verification_classifier": {
     "latest_artifact": "layout_verification_classifier_20261112_200705.joblib",
     "version_tag": "layout_verification_classifier_20261112_200705",
     "saved_at": "20261112_200705",
-    "dataset_name": "ICLR-ADAPT / OSIRIS Verification",
+    "dataset_name": "OSIRIS-style generated sample (generated data)",
     "metrics": {
       "Accuracy": 0.8475609756097561,
       "Precision": 0.8475609756097561,
@@ -190,13 +236,36 @@
     "target_names": [
       "drc_clean_probability"
     ],
-    "description": "Layout DRC/LVS verification classifier using RF"
+    "description": "Predicts the dataset's clean label using RF; does not run DRC or LVS",
+    "data_provenance": {
+      "dataset_id": "osiris_style_sample",
+      "name": "OSIRIS-style generated sample",
+      "origin": "synthetic",
+      "source": "data/sample/generate_sample.py in this project",
+      "limitations": [
+        "The rows are not part of the published OSIRIS dataset. Only some column names are similar.",
+        "Gain, GBW, phase margin, slew rate, CMRR, power and area come from simple equations with random noise.",
+        "The `drc_clean` and `lvs_verified` values are labels drawn at random, with fewer clean ones at large placement offsets. No DRC or LVS was run."
+      ],
+      "sha256": "fc7a5c0b43b0caf2ef9b1cbfbacc431b3b94cfd5295d8d3e146c387a2cee79d3",
+      "downloaded_at": null,
+      "rows_used": "all rows",
+      "origin_label": "Generated data",
+      "origin_note": "These rows come from equations and random numbers. They are not measurements, simulations or benchmark data."
+    },
+    "evaluation_basis": "Tested on held-out generated rows. The score shows only how well the model fits data that this project generated. Not benchmark performance.",
+    "label_correction": {
+      "corrected_on": "2026-12-25",
+      "previous_dataset_name": "ICLR-ADAPT / OSIRIS Verification",
+      "reason": "On 2026-12-25 the saved scores were reproduced to within rounding error with this dataset and the saved model file. Scores were not changed.",
+      "previous_description": "Layout DRC/LVS verification classifier using RF"
+    }
   },
   "osiris_area_pex_predictor": {
     "latest_artifact": "osiris_area_pex_predictor_20261112_200705.joblib",
     "version_tag": "osiris_area_pex_predictor_20261112_200705",
     "saved_at": "20261112_200705",
-    "dataset_name": "OSIRIS Official Parquet (89,108 Variants)",
+    "dataset_name": "OSIRIS variants table (published benchmark data)",
     "metrics": {
       "per_target": {
         "area": {
@@ -248,6 +317,29 @@
       "pex_score_mid",
       "pex_score_high"
     ],
-    "description": "Physical Area & Multi-Interval Parasitic Extraction (PEX) Score Predictor"
+    "description": "Estimates area and PEX scores of the published layouts; does not run extraction",
+    "data_provenance": {
+      "dataset_id": "osiris_variants",
+      "name": "OSIRIS variants table",
+      "origin": "benchmark",
+      "source": "https://huggingface.co/datasets/hardware-fab/osiris",
+      "limitations": [
+        "The layouts were made by the OSIRIS pipeline, not taken from silicon.",
+        "This table holds area and PEX scores only. Transistor sizes and simulation results are not in it.",
+        "PEX scores describe the published layouts. They are not extraction results for your layout."
+      ],
+      "sha256": "be761c3cfdeb40ee216745d80d8f7f41ca7b11fb90f4bd9cc7a8945f64cde532",
+      "downloaded_at": null,
+      "rows_used": "89,093 of 89,108 rows: rows without a target value are left out",
+      "origin_label": "Published benchmark data",
+      "origin_note": "This file is identical to the one its publisher released."
+    },
+    "evaluation_basis": "Tested on held-out rows of the published dataset, split by this project. Nobody has independently validated the result.",
+    "label_correction": {
+      "corrected_on": "2026-12-25",
+      "previous_dataset_name": "OSIRIS Official Parquet (89,108 Variants)",
+      "reason": "On 2026-12-25 the saved scores were reproduced to within rounding error with this dataset and the saved model file. Scores were not changed.",
+      "previous_description": "Physical Area & Multi-Interval Parasitic Extraction (PEX) Score Predictor"
+    }
   }
 }
