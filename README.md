@@ -314,3 +314,6 @@ The workbench implements a declarative trust policy in `config/model_trust_polic
 * Developed as an independent, transparent AI-assisted Analog IC Design Engineering Assistant.
 * Built using open-source tools: [Streamlit](https://streamlit.io/), [ngspice](http://ngspice.sourceforge.net/), [gdstk](https://github.com/heitzmann/gdstk), [scikit-learn](https://scikit-learn.org/).
 * **License:** Released under the [MIT License](LICENSE).
+## Project Collaboration
+
+SiliconPilot AI was developed collaboratively, combining electrical engineering knowledge, software development, AI/ML integration, and circuit simulation validation. The project reflects joint contributions to system design, implementation, testing, and documentation.
